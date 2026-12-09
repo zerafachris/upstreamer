@@ -1,6 +1,29 @@
-# upstreamer
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-light.svg">
+    <img alt="upstreamer — Small, verifiable OSS contributions from rootless Podman sandboxes." src="./docs/assets/hero-light.svg" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/zerafachris/upstreamer/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zerafachris/upstreamer/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/zerafachris/upstreamer/releases"><img alt="Release v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-0F766E?style=flat-square"></a>
+  <a href="https://www.python.org/"><img alt="Python >=3.12" src="https://img.shields.io/badge/python-%3E%3D3.12-0F766E?style=flat-square"></a>
+  <a href="./LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-24292F?style=flat-square"></a>
+</p>
 
 Automated open-source contribution runner using rootless containerized AI coding agents and a git-backed progress repository.
+
+## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-light.svg">
+    <img alt="upstreamer host control plane and rootless Podman trust boundary diagram" src="./docs/assets/architecture-light.svg" width="100%">
+  </picture>
+</p>
 
 ## Overview
 
