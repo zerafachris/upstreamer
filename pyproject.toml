@@ -8,16 +8,23 @@ version = "0.1.0"
 description = "Public OSS contribution runner using containerized AI coding agents and a git progress repository."
 readme = "README.md"
 license = { file = "LICENSE" }
+authors = [{ name = "zerafachris" }]
 requires-python = ">=3.12"
 classifiers = [
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
   "PyYAML==6.0.2",
   "jsonschema==4.23.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/zerafachris/upstreamer"
+Repository = "https://github.com/zerafachris/upstreamer"
+Issues = "https://github.com/zerafachris/upstreamer/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -37,7 +44,7 @@ upstreamer = ["prompts/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = ["src", "."]
 addopts = "-q"
 
 [tool.ruff]

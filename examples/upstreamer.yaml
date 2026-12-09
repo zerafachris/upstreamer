@@ -13,6 +13,7 @@ modes:
     time_budget_min: 45
     max_new_prs: 1
     max_followups: 10
+  # Reserved for a future release (currently disabled; only `cron` mode is supported):
   night:
     until: "07:00"
     max_new_prs: 4
@@ -36,6 +37,9 @@ sandbox:
     max_load1: 12
     min_mem_available_mib: 2048
 write_back: direct
+ssh_key_file: /etc/example/progress_deploy_key
+# Optional: pin GitHub SSH host keys to enforce StrictHostKeyChecking=yes
+# known_hosts_file: /etc/example/github_known_hosts
 exclusions:
   orgs: []
   email_domains: []

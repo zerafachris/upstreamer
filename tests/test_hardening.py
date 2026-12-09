@@ -697,7 +697,7 @@ def test_cron_runner_rejects_staged_workflow_file_locally(tmp_path: Path) -> Non
     def fake_gh(cmd, **kwargs):
         nonlocal fork_called
         if "contents/" in " ".join(cmd):
-            return SimpleNamespace(returncode=1, stdout="", stderr="404")
+            return SimpleNamespace(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
         if "fork" in cmd:
             fork_called = True
         return SimpleNamespace(returncode=0, stdout="", stderr="")

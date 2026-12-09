@@ -16,11 +16,12 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
-from upstreamer.scan import Scanner, scrub_summary
+from upstreamer.scan import Scanner
 from upstreamer.validate import (
     ValidationError,
     is_allowed_progress_path,
     validate_branch_name,
+    validate_gh_bin,
     validate_repo_slug,
     validate_slug_part,
 )
@@ -37,10 +38,40 @@ WORKFLOW_REFUSAL_RE = re.compile(
     r"refusing to allow .*? to create or update workflow|\.github/workflows/",
     re.IGNORECASE,
 )
+NOT_FOUND_RE = re.compile(
+    r"\bHTTP\s+404\b|\b404\s+Not\s+Found\b|\bstatus\"?\s*[:=]\s*\"?404\b",
+    re.IGNORECASE,
+)
+
+_GH_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "GH_HOST",
+    "GH_CONFIG_DIR",
+)
 
 
 class GitHubError(RuntimeError):
     """Raised when a GitHub CLI call fails."""
+
+
+class GitHubNotFoundError(GitHubError):
+    """Raised when a GitHub API resource returns HTTP 404 Not Found."""
 
 
 class WorkflowRefusedError(GitHubError):
@@ -79,7 +110,7 @@ class GitHubClient:
         token_env_var: str | None = None,
     ) -> None:
         self._scanner = scanner
-        self._gh_bin = gh_bin
+        self._gh_bin = validate_gh_bin(gh_bin)
         self._timeout = timeout
         self._runner = runner or subprocess.run
         self._token_env_var = token_env_var
@@ -97,7 +128,8 @@ class GitHubClient:
                 env=self._gh_env(),
             )
         except OSError as exc:
-            raise GitHubError(f"failed to invoke {self._gh_bin}: {exc}") from exc
+            safe_exc = self._scanner.scrub(str(exc), max_chars=200)
+            raise GitHubError(f"failed to invoke {self._gh_bin}: {safe_exc}") from exc
         except subprocess.TimeoutExpired as exc:
             raise GitHubError(f"gh command timed out after {self._timeout}s") from exc
 
@@ -105,13 +137,19 @@ class GitHubClient:
             err = (proc.stderr or "").strip()
             if is_workflow_refusal(err):
                 raise WorkflowRefusedError("push touches .github/workflows/ (refused by token)")
-            safe_err = scrub_summary(err, max_chars=300)
+            safe_err = self._scanner.scrub(err, max_chars=300)
+            if NOT_FOUND_RE.search(err):
+                raise GitHubNotFoundError(f"gh not found (exit {proc.returncode}): {safe_err}")
             raise GitHubError(f"gh failed (exit {proc.returncode}): {safe_err}")
         return proc.stdout
 
     def _gh_env(self) -> dict[str, str]:
-        env = dict(os.environ)
-        env.setdefault("GH_PROMPT_DISABLED", "1")
+        env: dict[str, str] = {}
+        for key in _GH_ENV_ALLOWLIST:
+            val = os.environ.get(key)
+            if val is not None:
+                env[key] = val
+        env["GH_PROMPT_DISABLED"] = "1"
         if self._token_env_var is not None:
             token = os.environ.get(self._token_env_var, "").strip()
             if not token:
@@ -119,7 +157,11 @@ class GitHubClient:
                     f"required token environment variable {self._token_env_var} is not set"
                 )
             env["GH_TOKEN"] = token
-            env.pop("GITHUB_TOKEN", None)
+        else:
+            for tok_key in ("GH_TOKEN", "GITHUB_TOKEN"):
+                tok_val = os.environ.get(tok_key)
+                if tok_val:
+                    env[tok_key] = tok_val
         return env
 
     def check_token_scopes(
@@ -168,11 +210,12 @@ class GitHubClient:
                 elif "public_repo" not in scope_set:
                     errors.append("token is missing public_repo scope")
         elif write_back == "pr":
-            if "public_repo" in scope_set or "repo" in scope_set:
+            if scopes:
                 errors.append(
-                    "pr write_back mode requires a token scoped exclusively to the progress repo"
+                    "pr write_back mode requires a fine-grained PAT or single-repo token "
+                    "(classic PATs cannot be scoped exclusively to the progress repo)"
                 )
-            elif not scopes:
+            else:
                 self._probe_fine_grained_permissions(
                     write_back=write_back,
                     progress_repo=progress_repo,
@@ -196,35 +239,82 @@ class GitHubClient:
         warnings: list[str],
     ) -> None:
         """Probe repo push permissions when X-OAuth-Scopes header is absent (fine-grained/app)."""
+        del warnings  # Probe failures always fail closed via errors.
         try:
-            raw = self._run_gh(["api", "user/repos?affiliation=owner&per_page=100"])
-            repos = json.loads(raw) if raw.strip() else []
-        except (GitHubError, json.JSONDecodeError):
-            warnings.append("could not probe fine-grained token repo permissions")
+            raw = self._run_gh(
+                [
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    "user/repos?affiliation=owner,collaborator,organization_member&per_page=100",
+                ]
+            )
+            parsed = json.loads(raw) if raw.strip() else None
+        except (GitHubError, json.JSONDecodeError) as exc:
+            errors.append(
+                f"could not probe fine-grained token repo permissions: "
+                f"{self._scanner.scrub(str(exc), max_chars=200)}"
+            )
             return
-        if not isinstance(repos, list):
+        if not isinstance(parsed, list):
+            errors.append("unexpected response while probing fine-grained token repo permissions")
             return
 
+        # Flatten --slurp output (list of page arrays) while accepting flat repo lists.
+        repos: list[dict[str, Any]] = []
+        for item in parsed:
+            if isinstance(item, list):
+                for sub in item:
+                    if isinstance(sub, dict):
+                        repos.append(sub)
+                    else:
+                        errors.append("malformed repo entry during token scope probe")
+                        return
+            elif isinstance(item, dict):
+                repos.append(item)
+            else:
+                errors.append("malformed response entry during token scope probe")
+                return
+
         expected_progress = progress_repo.lower() if progress_repo else None
+        if write_back == "pr" and not expected_progress:
+            errors.append("pr write_back token verification requires progress_repo")
+            return
+
+        progress_push_verified = False
         for entry in repos:
-            if not isinstance(entry, dict):
-                continue
-            perms = entry.get("permissions") or {}
-            if not isinstance(perms, dict) or not perms.get("push"):
-                continue
             full_name = str(entry.get("full_name") or "")
             is_private = bool(entry.get("private"))
+            perms = entry.get("permissions")
+            if not isinstance(perms, dict):
+                if write_back == "direct" and is_private:
+                    errors.append(
+                        "fine-grained token returned private repository "
+                        "without permissions metadata"
+                    )
+                    return
+                continue
+            has_write = bool(perms.get("push") or perms.get("admin") or perms.get("maintain"))
+            if not has_write:
+                continue
             if write_back == "direct" and is_private:
                 errors.append(
                     "fine-grained token has push access to a private repository; "
                     "direct mode requires public-only scope"
                 )
                 return
-            if write_back == "pr" and expected_progress and full_name.lower() != expected_progress:
-                errors.append(
-                    f"pr write_back token has push access outside {progress_repo} ({full_name})"
-                )
-                return
+            if write_back == "pr" and expected_progress:
+                if full_name.lower() != expected_progress:
+                    errors.append(
+                        f"pr write_back token has push access outside {progress_repo} ({full_name})"
+                    )
+                    return
+                progress_push_verified = True
+
+        if write_back == "pr" and expected_progress and not progress_push_verified:
+            errors.append(
+                f"pr write_back token does not have verified push access to {progress_repo}"
+            )
 
     def fetch_authored_prs(
         self,
@@ -281,9 +371,7 @@ class GitHubClient:
                 merged_at = pr_meta.get("merged_at")
                 closed_at = item.get("closed_at")
                 state = (
-                    "MERGED"
-                    if merged_at
-                    else ("OPEN" if item.get("state") == "open" else "CLOSED")
+                    "MERGED" if merged_at else ("OPEN" if item.get("state") == "open" else "CLOSED")
                 )
                 results.append(
                     {
@@ -313,7 +401,7 @@ class GitHubClient:
                 "--repo",
                 f"{owner}/{name}",
                 "--json",
-                "state,mergedAt,closedAt,reviewDecision,statusCheckRollup,headRefName,updatedAt",
+                "state,mergedAt,closedAt,reviewDecision,statusCheckRollup,headRefName,headRepositoryOwner,updatedAt",
             ]
         )
         return json.loads(raw)
@@ -332,12 +420,20 @@ class GitHubClient:
                 "--repo",
                 f"{owner}/{name}",
                 "--json",
-                "title,reviewDecision,reviews,comments,statusCheckRollup,headRefName",
+                "title,reviewDecision,reviews,comments,statusCheckRollup,headRefName,headRepositoryOwner",
             ]
         )
         view = json.loads(view_raw) if view_raw.strip() else {}
         if not isinstance(view, dict):
             view = {}
+
+        head_owner_raw = view.get("headRepositoryOwner")
+        if isinstance(head_owner_raw, dict):
+            head_repo_owner = str(head_owner_raw.get("login") or "")[:100] or None
+        elif isinstance(head_owner_raw, str):
+            head_repo_owner = head_owner_raw[:100] or None
+        else:
+            head_repo_owner = None
 
         reviews: list[str] = []
         for rev in (view.get("reviews") or [])[-10:]:
@@ -387,6 +483,7 @@ class GitHubClient:
         return {
             "title": str(view.get("title") or "")[:500],
             "head_ref": str(view.get("headRefName") or "")[:200] or None,
+            "head_repo_owner": head_repo_owner,
             "review_decision": str(view.get("reviewDecision") or "NONE").upper(),
             "reviews": reviews,
             "comments": comments,
@@ -395,7 +492,11 @@ class GitHubClient:
         }
 
     def fetch_repo_policy_files(self, repo: str) -> dict[str, str]:
-        """Fetch common contributing / AI-policy files from a target repo via GitHub API."""
+        """Fetch common contributing / AI-policy files from a target repo via GitHub API.
+
+        Only HTTP 404 Not Found is treated as file absence; all other GitHub API errors
+        (rate limits, 401/403, 5xx, timeouts) propagate so callers fail closed.
+        """
         owner, name = validate_repo_slug(repo)
         candidates = (
             "CONTRIBUTING.md",
@@ -422,7 +523,7 @@ class GitHubClient:
                         f"repos/{owner}/{name}/contents/{rel}",
                     ]
                 )
-            except GitHubError:
+            except GitHubNotFoundError:
                 continue
             if raw:
                 found[rel] = raw[:32_768]
@@ -551,9 +652,7 @@ class GitHubClient:
             parsed = json.loads(stripped)
             if isinstance(parsed, list):
                 filenames = [
-                    str(entry.get("filename") or "")
-                    for entry in parsed
-                    if isinstance(entry, dict)
+                    str(entry.get("filename") or "") for entry in parsed if isinstance(entry, dict)
                 ]
         elif stripped:
             filenames = [line.strip() for line in stripped.splitlines() if line.strip()]

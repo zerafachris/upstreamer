@@ -6,7 +6,10 @@ import importlib.resources
 import logging
 import os
 import re
+import shlex
+import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,6 +21,7 @@ from upstreamer.agents import AgentAdapter, AgentStatus, build_adapter
 from upstreamer.config import ControlConfig
 from upstreamer.github import (
     GitHubClient,
+    GitHubError,
     WorkflowRefusedError,
     ensure_ai_disclosure,
     is_workflow_refusal,
@@ -33,6 +37,7 @@ from upstreamer.policy import (
     can_start_maintain,
     check_ai_policy,
     check_confidence,
+    is_repo_excluded,
 )
 from upstreamer.progress import LocalLock, ProgressRepo
 from upstreamer.readme import load_recent_runs, render_showcase, update_readme_text
@@ -42,12 +47,15 @@ from upstreamer.sandbox import (
     SandboxRunner,
     _clean_git_env_dict,
     check_preflight,
+    read_repo_regular_file,
     restore_tracked_paths,
 )
 from upstreamer.scan import ScanBlockedError, Scanner, scrub_summary
 from upstreamer.validate import (
+    ValidationError,
     fence_untrusted,
     validate_branch_name,
+    validate_fork_push_branch,
     validate_repo_slug,
     validate_slug_part,
 )
@@ -55,6 +63,36 @@ from upstreamer.validate import (
 CHECKPOINT_INTERVAL_SECONDS = 15 * 60
 CONFIDENCE_RE = re.compile(r"Confidence\s*:\s*(\d{1,2})\s*/\s*10", re.I)
 REPLY_RE = re.compile(r"^Reply\s*:\s*(.+)$", re.I | re.M)
+_LOCAL_POLICY_PREFIXES: tuple[str, ...] = (
+    "contributing",
+    "ai_policy",
+    "ai-policy",
+    "policy",
+    "readme",
+    "pull_request_template",
+    "agents",
+    "claude",
+)
+_FORK_PUSH_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "XDG_CONFIG_HOME",
+    "GH_CONFIG_DIR",
+    "GH_HOST",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+)
 logger = logging.getLogger(__name__)
 
 
@@ -186,6 +224,46 @@ def _extract_ci_status(pr_view: dict[str, Any]) -> str:
     return "UNKNOWN"
 
 
+def _extract_head_repo_owner(pr_view: dict[str, Any]) -> str | None:
+    raw = pr_view.get("headRepositoryOwner")
+    if isinstance(raw, dict):
+        login = str(raw.get("login") or "").strip()
+        return login[:100] or None
+    if isinstance(raw, str):
+        login = raw.strip()
+        return login[:100] or None
+    return None
+
+
+def _collect_local_policy_files(workdir: Path) -> dict[str, str]:
+    """Read policy/contributing docs from a cloned repo using safe no-symlink bounded reads."""
+    found: dict[str, str] = {}
+    root = workdir.resolve()
+    search_dirs: tuple[tuple[Path, str], ...] = (
+        (root, ""),
+        (root / ".github", ".github/"),
+        (root / "docs", "docs/"),
+    )
+    for dpath, prefix in search_dirs:
+        if dpath.is_symlink() or not dpath.is_dir():
+            continue
+        try:
+            entries = sorted(dpath.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            low = entry.name.lower()
+            if not any(low.startswith(pref) for pref in _LOCAL_POLICY_PREFIXES):
+                continue
+            rel = f"{prefix}{entry.name}"
+            raw = read_repo_regular_file(root, rel, max_bytes=32_768, reject_symlinks=False)
+            if raw:
+                found[rel] = raw.decode("utf-8", errors="replace")
+    return found
+
+
 def refresh_prs_and_queue(
     github: GitHubClient,
     config: ControlConfig,
@@ -193,6 +271,8 @@ def refresh_prs_and_queue(
     queue: list[dict[str, Any]],
     *,
     now: datetime,
+    excluded: list[dict[str, Any]] | None = None,
+    scanner: Scanner | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Refresh state/prs.json from GitHub and enqueue maintain tasks for actionable open PRs."""
     live = github.fetch_authored_prs(
@@ -220,15 +300,23 @@ def refresh_prs_and_queue(
             if ts > latest_done_maintain.get(mkey, ""):
                 latest_done_maintain[mkey] = ts
 
+    excluded_list = excluded or []
     now_iso = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     for key, pr in list(existing_by_key.items()):
         if pr.get("state") != "OPEN":
             continue
+        if not is_repo_excluded(pr["repo"], config, excluded_list).allowed:
+            continue
         try:
             detail = github.fetch_pr_status(pr["repo"], int(pr["number"]))
         except Exception as exc:
+            safe_exc = (
+                scanner.scrub(str(exc), max_chars=200)
+                if scanner is not None
+                else scrub_summary(str(exc), max_chars=200)
+            )
             logger.warning(
-                "skipping PR status refresh for %s#%s: %s", pr["repo"], pr["number"], exc
+                "skipping PR status refresh for %s#%s: %s", pr["repo"], pr["number"], safe_exc
             )
             continue
         review = str(detail.get("reviewDecision") or "NONE").upper()
@@ -242,6 +330,10 @@ def refresh_prs_and_queue(
         if detail.get("updatedAt"):
             pr["updated_at"] = str(detail["updatedAt"])[:40]
         existing_by_key[key] = pr
+
+        head_owner = _extract_head_repo_owner(detail)
+        if head_owner and head_owner.lower() != config.identity.github_user.lower():
+            continue
 
         needs_attention = review in {"CHANGES_REQUESTED", "COMMENTED"} or ci == "FAIL"
         last_done = latest_done_maintain.get(key, "")
@@ -298,9 +390,7 @@ class CronRunner:
         self._sandbox = sandbox
         self._scanner = scanner
         self._adapters = (
-            adapters
-            if adapters is not None
-            else [build_adapter(a, sandbox) for a in config.agents]
+            adapters if adapters is not None else [build_adapter(a, sandbox) for a in config.agents]
         )
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._preflight_readers = preflight_readers
@@ -353,6 +443,17 @@ class CronRunner:
         status = "completed"
         took_over = False
 
+        prev_handlers: dict[int, Any] = {}
+        if threading.current_thread() is threading.main_thread():
+
+            def _handle_termination(signum: int, _frame: Any) -> None:
+                self._sandbox.cleanup_active_containers()
+                raise SystemExit(128 + signum)
+
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_termination)
+
         try:
             self._progress.sync()
             took_over = self._progress.acquire_shared_lock(rid, now=start_dt, dry_run=dry_run)
@@ -373,6 +474,8 @@ class CronRunner:
                     prs,
                     queue,
                     now=start_dt,
+                    excluded=excluded,
+                    scanner=self._scanner,
                 )
 
             # 5. Select eligible tasks within cron mode budgets.
@@ -439,8 +542,9 @@ class CronRunner:
                     status = "quota-exhausted"
                     break
 
-                # Periodic 15-minute checkpoint write-back.
+                # Periodic 15-minute checkpoint write-back and shared lock renewal.
                 if time.monotonic() - last_checkpoint >= CHECKPOINT_INTERVAL_SECONDS:
+                    self._progress.renew_shared_lock(rid, now=self._now_fn(), dry_run=dry_run)
                     self._save_state_and_readme(
                         rid=rid,
                         start_dt=start_dt,
@@ -480,12 +584,19 @@ class CronRunner:
                 events=events,
             )
         finally:
+            self._sandbox.cleanup_active_containers()
             if shared_lock_held:
                 try:
                     self._progress.release_shared_lock(rid, dry_run=dry_run)
                 except Exception as exc:
-                    logger.warning("failed to release shared lock %s: %s", rid, exc)
+                    logger.warning(
+                        "failed to release shared lock %s: %s",
+                        rid,
+                        self._scanner.scrub(str(exc), max_chars=200),
+                    )
             local_lock.release()
+            for sig, handler in prev_handlers.items():
+                signal.signal(sig, handler)
 
     def _pick_available_adapter(self, usage: dict[str, Any]) -> AgentAdapter | None:
         now = self._now_fn()
@@ -538,7 +649,7 @@ class CronRunner:
                 note = (
                     f"# Hand-over notes for `{task_id}`\n\n"
                     f"- Agent `{adapter.name}` hit quota/rate limit "
-                    f"({scrub_summary(res.error or 'limit', max_chars=200)}).\n"
+                    f"({self._scanner.scrub(res.error or 'limit', max_chars=200)}).\n"
                     f"- Switching to next available agent.\n"
                 )
                 self._safe_write_markdown(f"tasks/{task_id}/NOTES.md", note, events=events)
@@ -548,13 +659,11 @@ class CronRunner:
             record_agent_failure(usage, adapter.name, error=res.error or "agent error")
             events.append(
                 f"Agent {adapter.name} failed on {task_id}: "
-                f"{scrub_summary(res.error or 'error', max_chars=200)}."
+                f"{self._scanner.scrub(res.error or 'error', max_chars=200)}."
             )
             return res.status, res.output, adapter.name
 
-    def _safe_write_markdown(
-        self, rel_path: str, content: str, *, events: list[str]
-    ) -> bool:
+    def _safe_write_markdown(self, rel_path: str, content: str, *, events: list[str]) -> bool:
         try:
             self._progress.write_markdown(rel_path, content)
             return True
@@ -597,6 +706,7 @@ class CronRunner:
             task_id=task_id,
             repo=f"{owner}/{name}",
             prs=prs,
+            excluded=excluded,
             usage=usage,
             dry_run=dry_run,
             events=events,
@@ -616,8 +726,16 @@ class CronRunner:
         events: list[str],
         now_iso: str,
     ) -> tuple[str, str]:
-        # Mandatory AI-policy check (cannot be disabled).
-        policy_files = self._github.fetch_repo_policy_files(repo)
+        # Mandatory AI-policy check (cannot be disabled; fails closed on API error).
+        try:
+            policy_files = self._github.fetch_repo_policy_files(repo)
+        except GitHubError as exc:
+            task["status"] = "blocked"
+            events.append(
+                f"Policy check unavailable for {repo}: "
+                f"{self._scanner.scrub(str(exc), max_chars=200)}."
+            )
+            return "failed", "none"
         decision = check_ai_policy(policy_files)
         if not decision.allowed:
             reason = decision.reason or "ai-policy-ban"
@@ -633,8 +751,18 @@ class CronRunner:
             repo,
             progress_dir=self._progress.checkout_dir,
         )
+        local_policy_files = _collect_local_policy_files(workdir)
+        if local_policy_files:
+            local_decision = check_ai_policy(local_policy_files)
+            if not local_decision.allowed:
+                reason = local_decision.reason or "ai-policy-ban"
+                if local_decision.permanent_exclude:
+                    _add_exclusion(excluded, repo=repo, reason=reason, added_at=now_iso[:10])
+                task["status"] = "dropped"
+                events.append(f"Excluded {repo}: {reason}.")
+                return "dropped", "none"
         default_branch = self._detect_default_branch(workdir)
-        branch = validate_branch_name(f"upstreamer/{task_id}")
+        branch = validate_fork_push_branch(f"upstreamer/{task_id}")
         self._repo_git(workdir, ["checkout", "-B", branch])
         stripped_paths: list[str] = []
 
@@ -664,7 +792,7 @@ class CronRunner:
         spec_doc = (
             f"# Spec for `{task_id}` (`{repo}`)\n\n"
             f"- **Confidence:** {confidence}/10\n\n"
-            f"{scrub_summary(spec_out, max_chars=2000)}\n"
+            f"{self._scanner.scrub(spec_out, max_chars=2000)}\n"
         )
         if not self._safe_write_markdown(f"tasks/{task_id}/SPEC.md", spec_doc, events=events):
             task["status"] = "blocked"
@@ -680,9 +808,7 @@ class CronRunner:
         try:
             self._sandbox.install_dependencies(workdir, image=test_image)
         except NeedsNetworkBuildError:
-            _add_exclusion(
-                excluded, repo=repo, reason="needs-network-build", added_at=now_iso[:10]
-            )
+            _add_exclusion(excluded, repo=repo, reason="needs-network-build", added_at=now_iso[:10])
             task["status"] = "dropped"
             events.append(f"Excluded {repo}: needs-network-build.")
             return "dropped", used
@@ -724,7 +850,7 @@ class CronRunner:
             note = (
                 f"# Notes for `{task_id}`\n\n"
                 f"- Tests failed offline (exit {test_res.returncode}).\n"
-                f"- Summary: {scrub_summary(test_res.combined_output, max_chars=800)}\n"
+                f"- Summary: {self._scanner.scrub(test_res.combined_output, max_chars=800)}\n"
             )
             self._safe_write_markdown(f"tasks/{task_id}/NOTES.md", note, events=events)
             task["status"] = "blocked"
@@ -734,14 +860,10 @@ class CronRunner:
         # Restore any stripped upstream editor configs before staging/committing.
         restore_tracked_paths(workdir, stripped_paths)
 
-        commit_msg = f"fix: {scrub_summary(str(task['title']), max_chars=72)}"
+        commit_msg = f"fix: {self._scanner.scrub(str(task['title']), max_chars=72)}"
         self._configure_git_identity(workdir)
         self._repo_git(workdir, ["add", "-A"])
-        staged_files = [
-            p.strip()
-            for p in self._repo_git(workdir, ["diff", "--cached", "--name-only"]).splitlines()
-            if p.strip()
-        ]
+        staged_files = self._staged_files(workdir)
         if not staged_files:
             task["status"] = "dropped"
             events.append(f"Agent produced no file changes for {task_id}.")
@@ -766,17 +888,19 @@ class CronRunner:
             events.append(f"Leak scan blocked commit for {task_id}: {exc}")
             return "scan-blocked", used
 
+        pr_title = str(task["title"])[:200]
         pr_body = ensure_ai_disclosure(
             load_prompt_template("pr_body.md").format(
-                summary=scrub_summary(impl_out or str(task["title"]), max_chars=1200),
+                summary=self._scanner.scrub(impl_out or str(task["title"]), max_chars=1200),
                 testing="Verified locally inside offline rootless container (`--network=none`).",
             )
         )
         try:
+            self._scanner.assert_clean_text(pr_title, artifact=f"pr-title:{task_id}")
             self._scanner.assert_clean_text(pr_body, artifact=f"pr-body:{task_id}")
         except ScanBlockedError as exc:
             task["status"] = "blocked"
-            events.append(f"Leak scan blocked PR body for {task_id}: {exc}")
+            events.append(f"Leak scan blocked PR metadata for {task_id}: {exc}")
             return "scan-blocked", used
 
         if dry_run:
@@ -799,13 +923,17 @@ class CronRunner:
                 repo,
                 head=f"{self._cfg.identity.github_user}:{branch}",
                 base=default_branch,
-                title=str(task["title"])[:200],
+                title=pr_title,
                 body=pr_body,
             )
         except WorkflowRefusedError:
             task["status"] = "dropped"
             events.append(f"Dropped {task_id}: push touched .github/workflows/ (refused).")
             return "dropped", used
+        except ScanBlockedError as exc:
+            task["status"] = "blocked"
+            events.append(f"Leak scan blocked PR creation for {task_id}: {exc}")
+            return "scan-blocked", used
 
         pr_num = _extract_pr_number(pr_url)
         if pr_num is not None:
@@ -844,6 +972,7 @@ class CronRunner:
         task_id: str,
         repo: str,
         prs: list[dict[str, Any]],
+        excluded: list[dict[str, Any]],
         usage: dict[str, Any],
         dry_run: bool,
         events: list[str],
@@ -852,6 +981,12 @@ class CronRunner:
         pr_number = int(task.get("pr_number") or 0)
         if pr_number < 1:
             task["status"] = "dropped"
+            return "dropped", "none"
+
+        excl = is_repo_excluded(repo, self._cfg, excluded)
+        if not excl.allowed:
+            task["status"] = "dropped"
+            events.append(f"Dropped maintain {task_id}: {excl.reason or 'repo excluded'}.")
             return "dropped", "none"
 
         pr_record = next(
@@ -864,14 +999,47 @@ class CronRunner:
         try:
             fb_data = self._github.fetch_pr_feedback(repo, pr_number)
         except Exception as exc:
-            logger.warning("could not fetch PR feedback for %s#%s: %s", repo, pr_number, exc)
+            logger.warning(
+                "could not fetch PR feedback for %s#%s: %s",
+                repo,
+                pr_number,
+                self._scanner.scrub(str(exc), max_chars=200),
+            )
+
+        # Enforce maintainer AI-rejection policy on PR feedback.
+        maintainer_comments = [
+            *(fb_data.get("reviews") or []),
+            *(fb_data.get("comments") or []),
+            *(fb_data.get("inline_comments") or []),
+        ]
+        if maintainer_comments:
+            fb_policy = check_ai_policy({}, maintainer_comments=maintainer_comments)
+            if not fb_policy.allowed:
+                reason = fb_policy.reason or "maintainer-rejected-ai"
+                if fb_policy.permanent_exclude:
+                    _add_exclusion(excluded, repo=repo, reason=reason, added_at=now_iso[:10])
+                task["status"] = "dropped"
+                events.append(f"Excluded {repo}: {reason}.")
+                return "dropped", "none"
+
+        # Verify PR head belongs to the configured github_user fork when reported.
+        head_owner = fb_data.get("head_repo_owner")
+        if head_owner and str(head_owner).lower() != self._cfg.identity.github_user.lower():
+            task["status"] = "dropped"
+            events.append(
+                f"Dropped maintain {task_id}: PR head owner does not match configured user."
+            )
+            return "dropped", "none"
 
         raw_branch = (
-            (pr_record or {}).get("branch")
-            or fb_data.get("head_ref")
-            or f"upstreamer/{task_id}"
+            (pr_record or {}).get("branch") or fb_data.get("head_ref") or f"upstreamer/{task_id}"
         )
-        branch = validate_branch_name(str(raw_branch))
+        try:
+            branch = validate_fork_push_branch(str(raw_branch))
+        except ValidationError as exc:
+            task["status"] = "dropped"
+            events.append(f"Dropped maintain {task_id}: {exc}")
+            return "dropped", "none"
 
         fork_slug = f"{self._cfg.identity.github_user}/{repo.split('/', 1)[1]}"
         fork_url = self._fork_clone_url(fork_slug)
@@ -902,9 +1070,8 @@ class CronRunner:
             events.append(f"Maintain {task_id} blocked: dependency install failed: {exc}")
             return "failed", "none"
 
-        review_state = (
-            fb_data.get("review_decision")
-            or (pr_record or {}).get("review_status", "PENDING")
+        review_state = fb_data.get("review_decision") or (pr_record or {}).get(
+            "review_status", "PENDING"
         )
         fb_sections = [
             f"Title: {fb_data.get('title') or task.get('title', '')}",
@@ -963,11 +1130,7 @@ class CronRunner:
             events.append(f"Leak scan blocked reply for {task_id}: {exc}")
             return "scan-blocked", used
 
-        staged_files = [
-            p.strip()
-            for p in self._repo_git(workdir, ["diff", "--cached", "--name-only"]).splitlines()
-            if p.strip()
-        ]
+        staged_files = self._staged_files(workdir)
         if _touches_workflow_files(staged_files):
             task["status"] = "dropped"
             events.append(f"Dropped maintain {task_id}: staged changes touch .github/workflows/.")
@@ -1001,6 +1164,10 @@ class CronRunner:
             task["status"] = "dropped"
             events.append(f"Dropped maintain {task_id}: workflow file change refused.")
             return "dropped", used
+        except ScanBlockedError as exc:
+            task["status"] = "blocked"
+            events.append(f"Leak scan blocked PR comment for {task_id}: {exc}")
+            return "scan-blocked", used
 
         task["status"] = "done"
         task["updated_at"] = now_iso
@@ -1040,7 +1207,7 @@ class CronRunner:
             "",
         ]
         for ev in events or ["No events recorded."]:
-            report_lines.append(f"- {scrub_summary(ev, max_chars=300)}")
+            report_lines.append(f"- {self._scanner.scrub(ev, max_chars=300)}")
         report_text = "\n".join(report_lines) + "\n"
         self._progress.write_markdown(f"runs/{date_dir}/{rid}.md", report_text)
 
@@ -1086,49 +1253,62 @@ class CronRunner:
         self._repo_git(workdir, ["config", "user.name", self._cfg.identity.github_user])
         self._repo_git(workdir, ["config", "user.email", self._cfg.identity.commit_email])
 
-    def _push_fork_branch(self, workdir: Path, fork_slug: str, branch: str) -> None:
-        validate_repo_slug(fork_slug)
-        validate_branch_name(branch)
-        url = self._fork_clone_url(fork_slug)
-        env = dict(os.environ)
+    def _fork_push_env(self) -> dict[str, str]:
+        env: dict[str, str] = {}
+        for key in _FORK_PUSH_ENV_ALLOWLIST:
+            val = os.environ.get(key)
+            if val is not None:
+                env[key] = val
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_GLOBAL"] = "/dev/null"
         env["GIT_TERMINAL_PROMPT"] = "0"
+        return env
+
+    def _push_fork_branch(self, workdir: Path, fork_slug: str, branch: str) -> None:
+        validate_repo_slug(fork_slug)
+        validate_fork_push_branch(branch)
+        url = self._fork_clone_url(fork_slug)
+        cmd = [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "protocol.ext.allow=never",
+        ]
+        if url.lower().startswith("https://"):
+            gh_q = shlex.quote(self._cfg.gh_bin)
+            cmd.extend(["-c", f"credential.helper=!{gh_q} auth git-credential"])
+        cmd.extend(["-C", str(workdir), "push", "-u", url, f"HEAD:refs/heads/{branch}"])
         proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.sshCommand=false",
-                "-c",
-                "commit.gpgSign=false",
-                "-c",
-                "protocol.ext.allow=never",
-                "-C",
-                str(workdir),
-                "push",
-                "-u",
-                url,
-                f"HEAD:refs/heads/{branch}",
-            ],
+            cmd,
             capture_output=True,
             text=True,
             check=False,
             timeout=120,
-            env=env,
+            env=self._fork_push_env(),
         )
         if proc.returncode != 0:
             err = (proc.stderr or "").strip()
             if is_workflow_refusal(err):
                 raise WorkflowRefusedError("push touches .github/workflows/")
-            safe_err = scrub_summary(err, max_chars=300)
+            safe_err = self._scanner.scrub(err, max_chars=300)
             raise RuntimeError(f"git push to fork failed: {safe_err}")
 
-    @staticmethod
-    def _repo_git(workdir: Path, args: list[str]) -> str:
+    def _staged_files(self, workdir: Path) -> list[str]:
+        raw = self._repo_git_bytes(workdir, ["diff", "--cached", "--name-only", "-z"])
+        return [
+            chunk.decode("utf-8", errors="surrogateescape") for chunk in raw.split(b"\x00") if chunk
+        ]
+
+    def _repo_git(self, workdir: Path, args: list[str]) -> str:
         proc = subprocess.run(
             [
                 "git",
@@ -1138,6 +1318,8 @@ class CronRunner:
                 "core.fsmonitor=false",
                 "-c",
                 "core.sshCommand=false",
+                "-c",
+                "core.quotePath=false",
                 "-c",
                 "commit.gpgSign=false",
                 "-c",
@@ -1153,7 +1335,39 @@ class CronRunner:
             env=_clean_git_env_dict(),
         )
         if proc.returncode != 0:
-            safe_err = scrub_summary(proc.stderr or "", max_chars=300)
+            safe_err = self._scanner.scrub(proc.stderr or "", max_chars=300)
+            raise RuntimeError(f"git {' '.join(args)} failed: {safe_err}")
+        return proc.stdout
+
+    def _repo_git_bytes(self, workdir: Path, args: list[str]) -> bytes:
+        proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.sshCommand=false",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "protocol.ext.allow=never",
+                "-C",
+                str(workdir),
+                *args,
+            ],
+            capture_output=True,
+            text=False,
+            check=False,
+            timeout=60,
+            env=_clean_git_env_dict(),
+        )
+        if proc.returncode != 0:
+            err_text = (proc.stderr or b"").decode("utf-8", errors="replace")
+            safe_err = self._scanner.scrub(err_text, max_chars=300)
             raise RuntimeError(f"git {' '.join(args)} failed: {safe_err}")
         return proc.stdout
 
@@ -1161,7 +1375,7 @@ class CronRunner:
 def _touches_workflow_files(paths: list[str]) -> bool:
     for rel in paths:
         norm = rel.strip().replace("\\", "/").lstrip("/")
-        if norm.startswith(".github/workflows/"):
+        if norm.lower().startswith(".github/workflows/"):
             return True
     return False
 

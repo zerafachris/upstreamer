@@ -77,7 +77,8 @@ def test_agent_podman_command_has_hardened_flags_and_single_config_mount(tmp_pat
     assert "--cap-drop=ALL" in cmd
     assert "--security-opt=no-new-privileges" in cmd
     assert "--read-only" in cmd
-    assert "/tmp:size=512m,nosuid,nodev" in cmd
+    assert "/tmp:size=512m,nosuid,nodev,noexec" in cmd
+    assert "--memory-swap" in cmd
     assert "--userns=keep-id" in cmd
     assert "--network=pasta:--no-map-gw" in cmd
     assert f"{work.resolve()}:/work:rw" in cmd
@@ -174,7 +175,13 @@ def test_detect_install_and_test_commands(tmp_path: Path) -> None:
     node.mkdir()
     (node / "package-lock.json").write_text("{}", encoding="utf-8")
     (node / "package.json").write_text("{}", encoding="utf-8")
-    assert detect_install_command(node) == ["npm", "ci", "--ignore-scripts"]
+    assert detect_install_command(node) == [
+        "npm",
+        "ci",
+        "--ignore-scripts",
+        "--userconfig=/dev/null",
+        "--registry=https://registry.npmjs.org/",
+    ]
     assert detect_test_command(node) == ["npm", "test"]
 
     rust = tmp_path / "rust"

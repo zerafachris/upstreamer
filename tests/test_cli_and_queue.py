@@ -34,6 +34,9 @@ def _write_config(
 ) -> Path:
     agent_cfg = tmp_path / "agent-cfg"
     agent_cfg.mkdir(exist_ok=True)
+    effective_ssh_key = ssh_key
+    if effective_ssh_key is None and write_back == "direct":
+        effective_ssh_key = tmp_path / "default_deploy_key"
     data = {
         "identity": {
             "github_user": "example-user",
@@ -41,7 +44,7 @@ def _write_config(
         },
         "runner_id": "runner-a",
         "progress_repo": "example-user/upstreamer-log",
-        "ssh_key_file": str(ssh_key) if ssh_key else None,
+        "ssh_key_file": str(effective_ssh_key) if effective_ssh_key else None,
         "agents": [
             {
                 "name": "opencode",

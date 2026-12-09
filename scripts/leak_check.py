@@ -27,7 +27,14 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("private-key-header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
-    ("bearer-secret", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{24,}\b")),
+    ("age-secret-key", re.compile(r"\bAGE-SECRET-KEY-1[A-Z0-9]{58}\b")),
+    ("gitlab-pat", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("npm-token", re.compile(r"\bnpm_[A-Za-z0-9]{36,}\b")),
+    ("pypi-token", re.compile(r"\bpypi-[A-Za-z0-9_-]{32,}\b")),
+    ("hf-token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
+    ("url-credentials", re.compile(r"https?://[^\s/@:]+:[^\s/@]+@[^\s/]+")),
+    ("bearer-secret", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}(?=$|\s|[\"';,)])")),
 ]
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -37,10 +44,13 @@ BUILTIN_ALLOWED_EMAILS = frozenset({"git@github.com"})
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9:])"
-    r"(?:(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+|"
-    + ":"
-    + r":1|(?:0{1,4}:){7}0{0,3}1)"
-    r"(?![A-Za-z0-9:])",
+    r"(?:(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:.]+"
+    r"|" + ":" + r":ffff:[0-9a-f:.]+"
+    r"|(?:0{1,4}:){5}ffff:[0-9a-f:.]+"
+    r"|(?:0{0,4}:){1,7}" + ":" + r"0{0,3}1"
+    r"|" + ":" + r":0{0,3}1"
+    r"|(?:0{1,4}:){7}0{0,3}1)"
+    r"(?![A-Za-z0-9:.])",
     re.IGNORECASE,
 )
 INTERNAL_DOMAIN_RE = re.compile(
@@ -48,10 +58,17 @@ INTERNAL_DOMAIN_RE = re.compile(
     re.IGNORECASE,
 )
 HOST_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:/" + r"home/[A-Za-z0-9_.-]+|/" + r"srv/[A-Za-z0-9_.-]+)"
+    r"(?<![A-Za-z0-9_.-])(?:/"
+    + r"home/[A-Za-z0-9_.-]+|/"
+    + r"srv/[A-Za-z0-9_.-]+|/"
+    + r"Users/[A-Za-z0-9_.-]+|/"
+    + r"root/[A-Za-z0-9_.-]+|/"
+    + r"etc/upstreamer/|/"
+    + r"var/lib/upstreamer/)"
 )
 
 CGNAT_NET = ipaddress.IPv4Network((0x64400000, 10))
+LINK_LOCAL_V4 = ipaddress.IPv4Network((0xA9FE0000, 16))
 RFC1918_NETS = (
     ipaddress.IPv4Network((0x0A000000, 8)),
     ipaddress.IPv4Network((0xAC100000, 12)),
@@ -63,6 +80,7 @@ LINK_LOCAL_V6 = ipaddress.IPv6Network((0xFE80 << 112, 10))
 LOOPBACK_V6 = ipaddress.IPv6Address(1)
 
 SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "dist", "build"}
+MAX_SCAN_BYTES = 10 * 1024 * 1024
 
 
 def load_deny_list(path: Path | None) -> list[str]:
@@ -86,6 +104,8 @@ def _is_forbidden_ipv4(token: str) -> str | None:
         return None
     if addr in LOOPBACK_V4:
         return "loopback-ip"
+    if addr in LINK_LOCAL_V4:
+        return "link-local-ip"
     if addr in CGNAT_NET:
         return "cgnat-ip"
     if any(addr in net for net in RFC1918_NETS):
@@ -100,11 +120,55 @@ def _is_forbidden_ipv6(token: str) -> str | None:
         return None
     if addr == LOOPBACK_V6:
         return "ipv6-loopback"
+    if addr.ipv4_mapped is not None:
+        mapped_kind = _is_forbidden_ipv4(str(addr.ipv4_mapped))
+        if mapped_kind:
+            return f"ipv6-mapped-{mapped_kind}"
     if addr in ULA_V6:
         return "ipv6-ula"
     if addr in LINK_LOCAL_V6:
         return "ipv6-link-local"
     return None
+
+
+def _decode_scannable_views(raw: bytes) -> tuple[str, ...]:
+    """Decode bytes across UTF-8, NUL-spaced/stripped, and UTF-16LE/BE views."""
+    if b"\x00" not in raw:
+        return (raw.decode("utf-8", errors="replace"),)
+    views: list[str] = []
+    for candidate in (
+        raw.replace(b"\x00", b" ").decode("utf-8", errors="replace"),
+        raw.replace(b"\x00", b"").decode("utf-8", errors="replace"),
+    ):
+        if candidate and candidate not in views:
+            views.append(candidate)
+    if len(raw) >= 2:
+        even = raw[: len(raw) - (len(raw) % 2)]
+        for enc in ("utf-16-le", "utf-16-be"):
+            try:
+                decoded = even.decode(enc, errors="replace").lstrip("\ufeff")
+            except UnicodeError:
+                continue
+            if decoded and decoded not in views:
+                views.append(decoded)
+    return tuple(views)
+
+
+def scan_bytes(
+    raw: bytes,
+    *,
+    allowed_emails: set[str] | None = None,
+    deny_terms: list[str] | None = None,
+) -> list[str]:
+    """Scan raw bytes across UTF-8, NUL-normalized, and UTF-16 views."""
+    seen: set[str] = set()
+    findings: list[str] = []
+    for view in _decode_scannable_views(raw):
+        for hit in scan_text(view, allowed_emails=allowed_emails, deny_terms=deny_terms):
+            if hit not in seen:
+                seen.add(hit)
+                findings.append(hit)
+    return findings
 
 
 def scan_text(
@@ -190,15 +254,13 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = 0
     for file_path in iter_files([Path(p) for p in args.paths]):
         try:
-            raw = file_path.read_bytes()
+            with file_path.open("rb") as fh:
+                raw = fh.read(MAX_SCAN_BYTES)
         except OSError as exc:
             print(f"error reading {file_path}: {exc}", file=sys.stderr)
             exit_code = 1
             continue
-        if b"\x00" in raw:
-            continue
-        text = raw.decode("utf-8", errors="replace")
-        hits = scan_text(text, deny_terms=deny_terms)
+        hits = scan_bytes(raw, deny_terms=deny_terms)
         if hits:
             exit_code = 1
             for hit in hits:

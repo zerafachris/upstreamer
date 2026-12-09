@@ -14,6 +14,12 @@ SLUG_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 DIGEST_IMAGE_RE = re.compile(r"^[A-Za-z0-9._/-]+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$")
 BRANCH_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
+GH_BIN_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+GH_BIN_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+$")
+
+PROTECTED_BRANCHES: frozenset[str] = frozenset(
+    {"main", "master", "release", "staging", "stage", "stg", "production", "prd"}
+)
 
 STATE_FILES = frozenset(
     {
@@ -135,9 +141,7 @@ STATE_SCHEMAS: dict[str, dict[str, Any]] = {
     },
 }
 
-_STATE_VALIDATORS = {
-    rel: Draft202012Validator(schema) for rel, schema in STATE_SCHEMAS.items()
-}
+_STATE_VALIDATORS = {rel: Draft202012Validator(schema) for rel, schema in STATE_SCHEMAS.items()}
 
 
 class ValidationError(ValueError):
@@ -183,6 +187,57 @@ def validate_branch_name(branch: str) -> str:
         if not seg or seg in {".", ".."} or seg.startswith("."):
             raise ValidationError(f"invalid branch name segment: {branch!r}")
     return branch
+
+
+def validate_fork_push_branch(branch: str) -> str:
+    """Validate a fork push target branch and block protected default/release branch names."""
+    valid = validate_branch_name(branch)
+    if valid.lower() in PROTECTED_BRANCHES:
+        raise ValidationError(f"refusing to push to protected branch: {valid!r}")
+    return valid
+
+
+def validate_gh_bin(gh_bin: str) -> str:
+    """Validate a GitHub CLI executable name or absolute path against flag/shell injection."""
+    if not isinstance(gh_bin, str) or not gh_bin or gh_bin.startswith("-"):
+        raise ValidationError(f"invalid gh_bin: {gh_bin!r}")
+    if gh_bin.startswith("/"):
+        parts = gh_bin.split("/")
+        if ".." in parts or not GH_BIN_PATH_RE.fullmatch(gh_bin):
+            raise ValidationError(f"invalid gh_bin path: {gh_bin!r}")
+        return gh_bin
+    if not GH_BIN_NAME_RE.fullmatch(gh_bin):
+        raise ValidationError(f"invalid gh_bin executable name: {gh_bin!r}")
+    return gh_bin
+
+
+def validate_progress_repo_url(url: str, *, write_back: str) -> str:
+    """Validate progress_repo_url scheme for the configured write_back mode."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValidationError("progress_repo_url cannot be empty")
+    cleaned = url.strip()
+    if cleaned.startswith("-") or any(c.isspace() or ord(c) < 0x20 for c in cleaned):
+        raise ValidationError("progress_repo_url contains disallowed whitespace or leading dash")
+    lower = cleaned.lower()
+    if lower.startswith("ext::"):
+        raise ValidationError("progress_repo_url cannot use ext:: transport")
+    if lower.startswith("http://"):
+        raise ValidationError("progress_repo_url cannot use insecure http://")
+    if write_back == "direct":
+        if lower.startswith("https://"):
+            raise ValidationError(
+                "direct write_back requires an SSH progress_repo_url (not https://)"
+            )
+        if not (
+            lower.startswith("ssh://") or cleaned.startswith("git@") or cleaned.startswith("/")
+        ):
+            raise ValidationError(
+                "direct write_back requires an SSH URL (git@... or ssh://...) or local path"
+            )
+    elif write_back == "pr":
+        if not (lower.startswith("https://") or cleaned.startswith("/")):
+            raise ValidationError("pr write_back requires an https:// progress_repo_url")
+    return cleaned
 
 
 def validate_digest_image(image: str) -> str:
@@ -316,9 +371,34 @@ def is_forbidden_scratch_path(path: Path) -> bool:
     if resolved == Path("/"):
         return True
     return any(
-        resolved == pref or resolved.is_relative_to(pref)
-        for pref in FORBIDDEN_SCRATCH_PREFIXES
+        resolved == pref or resolved.is_relative_to(pref) for pref in FORBIDDEN_SCRATCH_PREFIXES
     )
+
+
+def is_forbidden_agent_config_dir(path: Path, *, home_dir: Path | None = None) -> bool:
+    """Return True if agent config_dir points at broad host roots or SSH key directories."""
+    resolved = path.resolve()
+    home_res = (home_dir if home_dir is not None else Path.home()).resolve()
+    exact_forbidden = {
+        Path("/"),
+        Path("/etc").resolve(),
+        Path("/home").resolve(),
+        Path("/Users").resolve(),
+        Path("/root").resolve(),
+        Path("/srv").resolve(),
+        Path("/tmp").resolve(),  # noqa: S108
+        Path("/var/tmp").resolve(),  # noqa: S108
+        home_res,
+    }
+    if resolved in exact_forbidden:
+        return True
+    if ".ssh" in resolved.parts:
+        return True
+    # Reject direct user home roots (/home/<user>, /Users/<user>) and top-level /srv/<dir>.
+    parts = resolved.parts
+    if len(parts) == 3 and parts[0] == "/" and parts[1] in {"home", "Users", "srv"}:
+        return True
+    return False
 
 
 def validate_scratch_subdir(
@@ -343,9 +423,7 @@ def validate_scratch_subdir(
     for forbidden in forbidden_roots or []:
         f_resolved = forbidden.resolve()
         if target == f_resolved or f_resolved in target.parents or target in f_resolved.parents:
-            raise ValidationError(
-                f"scratch dir {target} overlaps forbidden path {f_resolved}"
-            )
+            raise ValidationError(f"scratch dir {target} overlaps forbidden path {f_resolved}")
     return target
 
 

@@ -32,13 +32,15 @@ class RunSummary:
 def escape_md(value: object) -> str:
     """Escape third-party text so it cannot inject Markdown links, images, tables, or HTML.
 
-    Escapes `<`, `>`, `[`, `]`, `!`, `|`, backticks, breaks `://` autolinks, and collapses newlines.
+    Escapes `<`, `>`, `[`, `]`, `!`, `|`, backticks, breaks `://` and `www.` autolinks,
+    and collapses newlines.
     """
     text = str(value if value is not None else "")
     text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     text = text.replace("&", "&amp;")
     text = text.replace("<", "&lt;").replace(">", "&gt;")
     text = text.replace("://", "&#58;//")
+    text = re.sub(r"(?i)\bwww\.", "www&#46;", text)
     for ch in ("\\", "[", "]", "!", "|", "`"):
         text = text.replace(ch, f"\\{ch}")
     return re.sub(r"\s+", " ", text).strip()

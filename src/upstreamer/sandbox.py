@@ -20,9 +20,12 @@ Security invariants:
 
 from __future__ import annotations
 
+import errno
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tomllib
 import uuid
@@ -45,6 +48,7 @@ REPO_AGENT_CONFIG_PATHS: tuple[str, ...] = (
     ".claude.json",
     ".mcp.json",
     ".mcp.yaml",
+    ".mcp.yml",
     "opencode.json",
     "opencode.jsonc",
     ".opencode",
@@ -52,17 +56,45 @@ REPO_AGENT_CONFIG_PATHS: tuple[str, ...] = (
     ".cursorrules",
     ".vscode",
     ".codex",
+    ".codex.json",
     ".gemini",
     ".windsurf",
     ".aider.conf.yml",
+    ".clinerules",
+    ".roorules",
+    ".envrc",
     "CLAUDE.md",
+    "CLAUDE" + ".local.md",
     "AGENTS.md",
+    "GEMINI.md",
 )
 
 REPO_AGENT_CONFIG_NAMES: frozenset[str] = frozenset(REPO_AGENT_CONFIG_PATHS)
-REPO_AGENT_CONFIG_RELPATHS: frozenset[str] = frozenset({".github/copilot-instructions.md"})
+REPO_AGENT_CONFIG_NAMES_LOWER: frozenset[str] = frozenset(
+    p.lower() for p in REPO_AGENT_CONFIG_PATHS
+)
+REPO_AGENT_CONFIG_RELPATHS: frozenset[str] = frozenset(
+    {
+        ".github/copilot-instructions.md",
+        ".github/instructions",
+        ".github/agents",
+    }
+)
+REPO_AGENT_CONFIG_RELPATHS_LOWER: frozenset[str] = frozenset(
+    p.lower() for p in REPO_AGENT_CONFIG_RELPATHS
+)
 
 MAX_REQUIREMENTS_FILE_BYTES = 256 * 1024
+MAX_LOCKFILE_BYTES = 4 * 1024 * 1024
+
+_CARGO_SOURCE_RE = re.compile(r'^\s*source\s*=\s*"([^"]+)"', re.M)
+_ALLOWED_CARGO_SOURCES = frozenset(
+    {
+        "registry+https://github.com/rust-lang/crates.io-index",
+        "sparse+https://index.crates.io/",
+    }
+)
+_ALLOWED_NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
 
 _SAFE_PEP508_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
@@ -81,14 +113,15 @@ NETWORK_BUILD_ERROR_RE = re.compile(
 )
 
 CONTAINER_TMPFS_SPEC = "/tmp:size=512m,nosuid,nodev"  # noqa: S108 (container-private tmpfs)
+CONTAINER_TMPFS_NOEXEC_SPEC = "/tmp:size=512m,nosuid,nodev,noexec"  # noqa: S108 (container-private tmpfs)
 CONTAINER_DEPS_REL = ".upstreamer-deps"
+CONTAINER_DEPS_MOUNT = "/opt/upstreamer-deps"
 
 SAFE_CONTAINER_ENV: tuple[tuple[str, str], ...] = (
     ("HOME", "/tmp"),  # noqa: S108 (container-private tmpfs)
     ("TMPDIR", "/tmp"),  # noqa: S108 (container-private tmpfs)
     ("XDG_CACHE_HOME", "/tmp/.cache"),  # noqa: S108 (container-private tmpfs)
     ("XDG_DATA_HOME", "/tmp/.local/share"),  # noqa: S108 (container-private tmpfs)
-    ("PYTHONPATH", f"/work/{CONTAINER_DEPS_REL}"),
     ("PYTHONDONTWRITEBYTECODE", "1"),
     ("PIP_NO_CACHE_DIR", "1"),
 )
@@ -198,7 +231,10 @@ def strip_repo_agent_configs(repo_dir: Path) -> list[str]:
         for dname in list(dirs):
             target = cur_path / dname
             rel = target.relative_to(resolved_root).as_posix()
-            if dname in REPO_AGENT_CONFIG_NAMES or rel in REPO_AGENT_CONFIG_RELPATHS:
+            if (
+                dname.lower() in REPO_AGENT_CONFIG_NAMES_LOWER
+                or rel.lower() in REPO_AGENT_CONFIG_RELPATHS_LOWER
+            ):
                 if target.is_symlink():
                     target.unlink()
                 else:
@@ -209,7 +245,10 @@ def strip_repo_agent_configs(repo_dir: Path) -> list[str]:
         for fname in files:
             target = cur_path / fname
             rel = target.relative_to(resolved_root).as_posix()
-            if fname in REPO_AGENT_CONFIG_NAMES or rel in REPO_AGENT_CONFIG_RELPATHS:
+            if (
+                fname.lower() in REPO_AGENT_CONFIG_NAMES_LOWER
+                or rel.lower() in REPO_AGENT_CONFIG_RELPATHS_LOWER
+            ):
                 target.unlink()
                 removed.append(rel)
 
@@ -279,9 +318,7 @@ def parse_safe_pep508_requirements(lines: Iterable[str]) -> list[str]:
             )
         lower = line.lower()
         if any(tok in lower for tok in _UNSAFE_REQ_SUBSTRINGS):
-            raise NeedsNetworkBuildError(
-                "needs-network-build: non-registry URL or VCS requirement"
-            )
+            raise NeedsNetworkBuildError("needs-network-build: non-registry URL or VCS requirement")
         if not _SAFE_PEP508_RE.match(line):
             raise NeedsNetworkBuildError(
                 "needs-network-build: requirement failed strict PEP 508 validation"
@@ -290,9 +327,188 @@ def parse_safe_pep508_requirements(lines: Iterable[str]) -> list[str]:
     return parsed
 
 
+def read_repo_regular_file(
+    repo_dir: Path,
+    rel: str,
+    *,
+    max_bytes: int,
+    reject_symlinks: bool = True,
+) -> bytes | None:
+    """Safely read a regular file inside repo_dir without following symlinks or unbounded reads."""
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        return None
+    root = repo_dir.resolve()
+    try:
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        for seg in parts[:-1]:
+            try:
+                next_fd = os.open(
+                    seg,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                    return None
+                if exc.errno == errno.ELOOP:
+                    if reject_symlinks:
+                        raise NeedsNetworkBuildError(
+                            f"needs-network-build: symlinked directory in {rel}"
+                        ) from exc
+                    return None
+                raise NeedsNetworkBuildError(
+                    f"needs-network-build: unreadable directory for {rel}"
+                ) from exc
+            os.close(dir_fd)
+            dir_fd = next_fd
+
+        leaf = parts[-1]
+        open_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(leaf, open_flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            if exc.errno == errno.ELOOP:
+                if reject_symlinks:
+                    raise NeedsNetworkBuildError(
+                        f"needs-network-build: symlinked file {rel} is disallowed"
+                    ) from exc
+                return None
+            if exc.errno == errno.EISDIR:
+                return None
+            raise NeedsNetworkBuildError(f"needs-network-build: unreadable {rel}") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                if reject_symlinks:
+                    raise NeedsNetworkBuildError(
+                        f"needs-network-build: non-regular file {rel} is disallowed"
+                    )
+                return None
+            if st.st_size > max_bytes:
+                raise NeedsNetworkBuildError(f"needs-network-build: {rel} exceeds size limit")
+            chunks: list[bytes] = []
+            total = 0
+            while total <= max_bytes:
+                chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > max_bytes:
+                raise NeedsNetworkBuildError(f"needs-network-build: {rel} exceeds size limit")
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _is_repo_regular_file(repo_dir: Path, rel: str, *, reject_symlinks: bool = True) -> bool:
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        return False
+    root = repo_dir.resolve()
+    try:
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        for seg in parts[:-1]:
+            try:
+                next_fd = os.open(
+                    seg,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                if exc.errno == errno.ELOOP and reject_symlinks:
+                    raise NeedsNetworkBuildError(
+                        f"needs-network-build: symlinked directory in {rel}"
+                    ) from exc
+                return False
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            st = os.lstat(parts[-1], dir_fd=dir_fd)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            if reject_symlinks:
+                raise NeedsNetworkBuildError(
+                    f"needs-network-build: symlinked file {rel} is disallowed"
+                )
+            return False
+        return stat.S_ISREG(st.st_mode)
+    finally:
+        os.close(dir_fd)
+
+
+def _repo_entry_exists(repo_dir: Path, rel: str) -> bool:
+    """Return True if rel exists inside repo_dir as a regular file, directory, or symlink."""
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        return False
+    cur = repo_dir.resolve()
+    for seg in parts:
+        cur = cur / seg
+        if cur.is_symlink():
+            return True
+        if not cur.exists():
+            return False
+    return True
+
+
+def _validate_npm_lockfile(raw: bytes) -> None:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise NeedsNetworkBuildError("needs-network-build: invalid package-lock.json") from exc
+    if not isinstance(doc, dict):
+        return
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            resolved = node.get("resolved")
+            if isinstance(resolved, str) and resolved:
+                if not resolved.startswith(_ALLOWED_NPM_REGISTRY_PREFIX):
+                    raise NeedsNetworkBuildError(
+                        "needs-network-build: non-standard registry URL in package-lock.json"
+                    )
+            for v in node.values():
+                if isinstance(v, dict | list):
+                    _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, dict | list):
+                    _walk(item)
+
+    _walk(doc)
+
+
+def _validate_cargo_lockfile(raw: bytes) -> None:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise NeedsNetworkBuildError("needs-network-build: invalid Cargo.lock") from exc
+    for match in _CARGO_SOURCE_RE.finditer(text):
+        src = match.group(1).strip()
+        if src not in _ALLOWED_CARGO_SOURCES:
+            raise NeedsNetworkBuildError(
+                "needs-network-build: non-crates.io dependency source in Cargo.lock"
+            )
+
+
 def _pip_install_args(reqs: list[str]) -> list[str]:
     return [
         "python3",
+        "-I",
         "-m",
         "pip",
         "install",
@@ -300,19 +516,18 @@ def _pip_install_args(reqs: list[str]) -> list[str]:
         "--no-build-isolation",
         "--no-input",
         "--target",
-        f"/work/{CONTAINER_DEPS_REL}",
+        CONTAINER_DEPS_MOUNT,
         "--",
         *reqs,
     ]
 
 
-def _extract_pyproject_requirements(pyproject_path: Path) -> list[str]:
-    try:
-        raw = pyproject_path.read_bytes()
-    except OSError as exc:
-        raise NeedsNetworkBuildError("needs-network-build: unreadable pyproject.toml") from exc
-    if len(raw) > MAX_REQUIREMENTS_FILE_BYTES:
-        raise NeedsNetworkBuildError("needs-network-build: pyproject.toml exceeds size limit")
+def _extract_pyproject_requirements(repo_dir: Path) -> list[str]:
+    raw = read_repo_regular_file(
+        repo_dir, "pyproject.toml", max_bytes=MAX_REQUIREMENTS_FILE_BYTES, reject_symlinks=True
+    )
+    if raw is None:
+        return []
     try:
         doc = tomllib.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -350,45 +565,87 @@ def _extract_pyproject_requirements(pyproject_path: Path) -> list[str]:
 
 def detect_install_command(repo_dir: Path) -> list[str] | None:
     """Return a lifecycle-script-disabled dependency install command for the repo, or None."""
-    if (repo_dir / "package-lock.json").is_file():
-        return ["npm", "ci", "--ignore-scripts"]
-    if (repo_dir / "package.json").is_file():
-        return ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]
-    req_file = repo_dir / "requirements.txt"
-    if req_file.is_file():
+    if _is_repo_regular_file(repo_dir, "package-lock.json", reject_symlinks=True):
+        if _repo_entry_exists(repo_dir, ".npmrc"):
+            raise NeedsNetworkBuildError(
+                "needs-network-build: repo .npmrc is disallowed during networked install"
+            )
+        lock_raw = read_repo_regular_file(
+            repo_dir, "package-lock.json", max_bytes=MAX_LOCKFILE_BYTES, reject_symlinks=True
+        )
+        if lock_raw is not None:
+            _validate_npm_lockfile(lock_raw)
+        return [
+            "npm",
+            "ci",
+            "--ignore-scripts",
+            "--userconfig=/dev/null",
+            f"--registry={_ALLOWED_NPM_REGISTRY_PREFIX}",
+        ]
+    if _is_repo_regular_file(repo_dir, "package.json", reject_symlinks=True):
+        if _repo_entry_exists(repo_dir, ".npmrc"):
+            raise NeedsNetworkBuildError(
+                "needs-network-build: repo .npmrc is disallowed during networked install"
+            )
+        return [
+            "npm",
+            "install",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--userconfig=/dev/null",
+            f"--registry={_ALLOWED_NPM_REGISTRY_PREFIX}",
+        ]
+    req_raw = read_repo_regular_file(
+        repo_dir, "requirements.txt", max_bytes=MAX_REQUIREMENTS_FILE_BYTES, reject_symlinks=True
+    )
+    if req_raw is not None:
         try:
-            raw = req_file.read_bytes()
-            if len(raw) > MAX_REQUIREMENTS_FILE_BYTES:
-                raise NeedsNetworkBuildError("needs-network-build: requirements.txt too large")
-            lines = raw.decode("utf-8").splitlines()
-        except (OSError, UnicodeDecodeError) as exc:
+            lines = req_raw.decode("utf-8").splitlines()
+        except UnicodeDecodeError as exc:
             raise NeedsNetworkBuildError(
                 "needs-network-build: unreadable requirements.txt"
             ) from exc
         reqs = parse_safe_pep508_requirements(lines)
         return _pip_install_args(reqs) if reqs else None
-    pyproject = repo_dir / "pyproject.toml"
-    if pyproject.is_file():
-        reqs = _extract_pyproject_requirements(pyproject)
+    if _is_repo_regular_file(repo_dir, "pyproject.toml", reject_symlinks=True):
+        reqs = _extract_pyproject_requirements(repo_dir)
         return _pip_install_args(reqs) if reqs else None
-    if (repo_dir / "setup.py").is_file() or (repo_dir / "setup.cfg").is_file():
+    if _is_repo_regular_file(repo_dir, "setup.py", reject_symlinks=True) or _is_repo_regular_file(
+        repo_dir, "setup.cfg", reject_symlinks=True
+    ):
         raise NeedsNetworkBuildError(
             "needs-network-build: setup.py/setup.cfg requires build script execution"
         )
-    if (repo_dir / "Cargo.toml").is_file():
+    if _is_repo_regular_file(repo_dir, "Cargo.toml", reject_symlinks=True):
+        if (
+            _repo_entry_exists(repo_dir, ".cargo/config")
+            or _repo_entry_exists(repo_dir, ".cargo/config.toml")
+            or (repo_dir / ".cargo").is_symlink()
+        ):
+            raise NeedsNetworkBuildError(
+                "needs-network-build: repo .cargo/config is disallowed during networked install"
+            )
+        cargo_lock_raw = read_repo_regular_file(
+            repo_dir, "Cargo.lock", max_bytes=MAX_LOCKFILE_BYTES, reject_symlinks=True
+        )
+        if cargo_lock_raw is not None:
+            _validate_cargo_lockfile(cargo_lock_raw)
         return ["cargo", "fetch", "--locked"]
     return None
 
 
 def detect_test_command(repo_dir: Path) -> list[str] | None:
     """Return a default test command for the repository, or None if unknown."""
-    if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file():
+    if _is_repo_regular_file(
+        repo_dir, "pytest.ini", reject_symlinks=False
+    ) or _is_repo_regular_file(repo_dir, "pyproject.toml", reject_symlinks=False):
         return ["pytest"]
-    if (repo_dir / "package.json").is_file():
+    if _is_repo_regular_file(repo_dir, "package.json", reject_symlinks=False):
         return ["npm", "test"]
-    if (repo_dir / "Cargo.toml").is_file():
+    if _is_repo_regular_file(repo_dir, "Cargo.toml", reject_symlinks=False):
         return ["cargo", "test", "--offline"]
-    if (repo_dir / "go.mod").is_file():
+    if _is_repo_regular_file(repo_dir, "go.mod", reject_symlinks=False):
         return ["go", "test", "./..."]
     return None
 
@@ -412,6 +669,28 @@ class SandboxRunner:
         self._podman_bin = podman_bin
         self._git_bin = git_bin
         self._runner = runner or subprocess.run
+        self._active_containers: set[str] = set()
+
+    @staticmethod
+    def deps_dir_for(workdir: Path) -> Path:
+        """Return container-external sibling dependency dir outside the untrusted repo tree."""
+        resolved = workdir.resolve()
+        return resolved.parent / f".deps-{resolved.name}"
+
+    @staticmethod
+    def _remove_repo_deps_dir(workdir: Path) -> None:
+        """Delete any pre-existing .upstreamer-deps tracked or dropped inside an untrusted repo."""
+        stale = workdir / CONTAINER_DEPS_REL
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink()
+        elif stale.is_dir():
+            shutil.rmtree(stale)
+
+    def cleanup_active_containers(self) -> None:
+        """Force-remove any currently tracked running containers (used on SIGTERM/SIGINT)."""
+        for cname in list(self._active_containers):
+            self._force_remove_container(cname)
+            self._active_containers.discard(cname)
 
     def check_podman(self) -> str:
         """Verify podman is installed and runnable; raise SandboxError if missing."""
@@ -461,6 +740,9 @@ class SandboxRunner:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             shutil.rmtree(dest)
+        deps_dir = self.deps_dir_for(dest)
+        if deps_dir.exists():
+            shutil.rmtree(deps_dir)
         cmd = [
             self._git_bin,
             "-c",
@@ -491,6 +773,8 @@ class SandboxRunner:
         )
         if proc.returncode != 0:
             raise SandboxError(f"git clone failed for {repo}: {(proc.stderr or '').strip()[:300]}")
+        self._remove_repo_deps_dir(dest)
+        self._exclude_container_deps(dest)
         return dest
 
     def _clean_git_env(self) -> dict[str, str]:
@@ -503,6 +787,7 @@ class SandboxRunner:
         network: str,
         interactive: bool = False,
         container_name: str | None = None,
+        tmpfs_noexec: bool = True,
     ) -> list[str]:
         cname = container_name or f"upstreamer-{uuid.uuid4().hex[:12]}"
         flags = [
@@ -512,6 +797,7 @@ class SandboxRunner:
         ]
         if interactive:
             flags.append("-i")
+        tmpfs_spec = CONTAINER_TMPFS_NOEXEC_SPEC if tmpfs_noexec else CONTAINER_TMPFS_SPEC
         flags.extend(
             [
                 "--name",
@@ -522,8 +808,10 @@ class SandboxRunner:
                 str(self._config.pids),
                 "--read-only",
                 "--tmpfs",
-                CONTAINER_TMPFS_SPEC,
+                tmpfs_spec,
                 "--memory",
+                self._config.memory,
+                "--memory-swap",
                 self._config.memory,
                 "--cpus",
                 str(self._config.cpus),
@@ -577,6 +865,9 @@ class SandboxRunner:
         timeout: int | None = None,
     ) -> ExecResult:
         effective_timeout = timeout if timeout is not None else self._config.timeout_min * 60
+        cname = self._extract_container_name(cmd)
+        if cname:
+            self._active_containers.add(cname)
         try:
             proc = self._runner(
                 cmd,
@@ -594,7 +885,6 @@ class SandboxRunner:
                 timed_out=False,
             )
         except subprocess.TimeoutExpired as exc:
-            cname = self._extract_container_name(cmd)
             if cname:
                 self._force_remove_container(cname)
             out = (
@@ -610,6 +900,9 @@ class SandboxRunner:
             return ExecResult(returncode=124, stdout=out, stderr=err, timed_out=True)
         except OSError as exc:
             raise SandboxError(f"failed to start container: {exc}") from exc
+        finally:
+            if cname:
+                self._active_containers.discard(cname)
 
     def _podman_host_env(self) -> dict[str, str]:
         """Host environment for invoking podman CLI — never passes GH_TOKEN or SSH secrets."""
@@ -667,11 +960,17 @@ class SandboxRunner:
         image: str,
         workdir: Path,
         install_cmd: list[str],
+        *,
+        deps_dir: Path | None = None,
     ) -> list[str]:
         """Build the hardened podman command for dependency install (no tokens, no agent config)."""
         pinned = validate_digest_image(image)
-        cmd = self._base_podman_flags(network="pasta:--no-map-gw", interactive=False)
+        effective_deps = (deps_dir or self.deps_dir_for(workdir)).resolve()
+        cmd = self._base_podman_flags(
+            network="pasta:--no-map-gw", interactive=False, tmpfs_noexec=True
+        )
         cmd.extend(self._work_mount_flags(workdir, read_only=False))
+        cmd.extend(["-v", f"{effective_deps}:{CONTAINER_DEPS_MOUNT}:rw"])
         cmd.extend([pinned, *install_cmd])
         return cmd
 
@@ -688,11 +987,16 @@ class SandboxRunner:
         Raises NeedsNetworkBuildError if blocked by --only-binary, PEP 508 validation,
         or build script guards; raises SandboxError on any other non-zero exit.
         """
+        self._remove_repo_deps_dir(workdir)
         chosen = install_cmd if install_cmd is not None else detect_install_command(workdir)
         if not chosen:
             return None
+        deps_dir = self.deps_dir_for(workdir)
+        if deps_dir.exists():
+            shutil.rmtree(deps_dir)
+        deps_dir.mkdir(parents=True, exist_ok=True)
         self._exclude_container_deps(workdir)
-        cmd = self.build_install_command(image, workdir, chosen)
+        cmd = self.build_install_command(image, workdir, chosen, deps_dir=deps_dir)
         result = self._exec_container(cmd, timeout=timeout)
         if result.returncode != 0:
             if NETWORK_BUILD_ERROR_RE.search(result.combined_output):
@@ -707,20 +1011,30 @@ class SandboxRunner:
             return
         exclude_file = info_dir / "exclude"
         existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
-        if CONTAINER_DEPS_REL not in existing.splitlines():
+        lines = existing.splitlines()
+        additions = [entry for entry in (CONTAINER_DEPS_REL, "node_modules/") if entry not in lines]
+        if additions:
             sep = "\n" if existing and not existing.endswith("\n") else ""
-            exclude_file.write_text(f"{existing}{sep}{CONTAINER_DEPS_REL}\n", encoding="utf-8")
+            exclude_file.write_text(
+                f"{existing}{sep}" + "\n".join(additions) + "\n", encoding="utf-8"
+            )
 
     def build_test_command(
         self,
         image: str,
         workdir: Path,
         test_cmd: list[str],
+        *,
+        deps_dir: Path | None = None,
     ) -> list[str]:
         """Build the hardened podman command for running tests with --network=none."""
         pinned = validate_digest_image(image)
-        cmd = self._base_podman_flags(network="none", interactive=False)
+        cmd = self._base_podman_flags(network="none", interactive=False, tmpfs_noexec=False)
         cmd.extend(self._work_mount_flags(workdir, read_only=False))
+        effective_deps = (deps_dir or self.deps_dir_for(workdir)).resolve()
+        if effective_deps.is_dir():
+            cmd.extend(["-v", f"{effective_deps}:{CONTAINER_DEPS_MOUNT}:ro"])
+        cmd.extend(["-e", f"PYTHONPATH={CONTAINER_DEPS_MOUNT}"])
         cmd.extend([pinned, *test_cmd])
         return cmd
 

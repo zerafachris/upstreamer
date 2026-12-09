@@ -184,7 +184,7 @@ def _make_fake_podman_runner(
         assert "--cap-drop=ALL" in cmd
         assert "--security-opt=no-new-privileges" in cmd
         assert "--read-only" in cmd
-        assert "/tmp:size=512m,nosuid,nodev" in cmd
+        assert "/tmp:size=512m,nosuid,nodev" in cmd or "/tmp:size=512m,nosuid,nodev,noexec" in cmd
         assert "--userns=keep-id" in cmd
 
         # Extract mounted /work path and read-only status.
@@ -235,9 +235,7 @@ def _make_fake_podman_runner(
                 )
             assert work_ro is False
             # Implementation step: fix app.py
-            (work_dir / "app.py").write_text(
-                "def add(a, b):\n    return a + b\n", encoding="utf-8"
-            )
+            (work_dir / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
             return SimpleNamespace(
                 returncode=0,
                 stdout="Fixed add() operator from subtraction to addition.",
@@ -263,7 +261,7 @@ def _make_fake_github(
             for fname, content in files.items():
                 if f"contents/{fname}" in " ".join(cmd):
                     return SimpleNamespace(returncode=0, stdout=content, stderr="")
-            return SimpleNamespace(returncode=1, stdout="", stderr="Not Found")
+            return SimpleNamespace(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
         if "fork" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "pr" in cmd and "create" in cmd:

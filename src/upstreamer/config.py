@@ -12,8 +12,11 @@ from jsonschema import Draft202012Validator
 
 from upstreamer.validate import (
     ValidationError,
+    is_forbidden_agent_config_dir,
     is_forbidden_scratch_path,
     validate_digest_image,
+    validate_gh_bin,
+    validate_progress_repo_url,
     validate_repo_slug,
     validate_slug_part,
 )
@@ -51,6 +54,8 @@ CONFIG_SCHEMA: dict[str, Any] = {
         "progress_repo": {"type": "string", "minLength": 3, "maxLength": 200},
         "progress_repo_url": {"type": ["string", "null"], "maxLength": 500},
         "ssh_key_file": {"type": ["string", "null"], "maxLength": 500},
+        "known_hosts_file": {"type": ["string", "null"], "maxLength": 500},
+        "gh_bin": {"type": "string", "minLength": 1, "maxLength": 300},
         "agents": {
             "type": "array",
             "minItems": 1,
@@ -254,6 +259,8 @@ class ControlConfig:
     targets: TargetsConfig = field(default_factory=TargetsConfig)
     progress_repo_url: str | None = None
     ssh_key_file: Path | None = None
+    known_hosts_file: Path | None = None
+    gh_bin: str = "gh"
 
     def effective_progress_url(self) -> str:
         if self.progress_repo_url:
@@ -303,6 +310,11 @@ def load_config(path: Path) -> ControlConfig:
         cfg_dir = Path(a["config_dir"])
         if not cfg_dir.is_absolute():
             raise ValidationError(f"agent {name} config_dir must be an absolute path")
+        if is_forbidden_agent_config_dir(cfg_dir):
+            raise ValidationError(
+                f"agent {name} config_dir cannot point to broad host root or SSH directory: "
+                f"{cfg_dir}"
+            )
         agents.append(
             AgentConfig(
                 name=name,
@@ -360,9 +372,7 @@ def load_config(path: Path) -> ControlConfig:
             or scratch_res in cfg_res.parents
             or cfg_res in scratch_res.parents
         ):
-            raise ValidationError(
-                f"agent {agent.name} config_dir must not overlap sandbox.scratch"
-            )
+            raise ValidationError(f"agent {agent.name} config_dir must not overlap sandbox.scratch")
 
     memory = sb_raw.get("memory", "2g")
     if not MEMORY_RE.fullmatch(memory):
@@ -411,8 +421,27 @@ def load_config(path: Path) -> ControlConfig:
         exclude_repos=tuple(exclude_repos),
     )
 
+    write_back = raw["write_back"]
+    progress_repo_url_raw = raw.get("progress_repo_url")
+    progress_repo_url = (
+        validate_progress_repo_url(progress_repo_url_raw, write_back=write_back)
+        if progress_repo_url_raw is not None
+        else None
+    )
+
     ssh_key_raw = raw.get("ssh_key_file")
-    return ControlConfig(
+    ssh_key_file = Path(ssh_key_raw) if ssh_key_raw else None
+    if ssh_key_file is not None and not ssh_key_file.is_absolute():
+        raise ValidationError("ssh_key_file must be an absolute path")
+
+    known_hosts_raw = raw.get("known_hosts_file")
+    known_hosts_file = Path(known_hosts_raw) if known_hosts_raw else None
+    if known_hosts_file is not None and not known_hosts_file.is_absolute():
+        raise ValidationError("known_hosts_file must be an absolute path")
+
+    gh_bin = validate_gh_bin(raw.get("gh_bin", "gh"))
+
+    cfg = ControlConfig(
         identity=IdentityConfig(github_user=gh_user, commit_email=email),
         runner_id=runner_id,
         progress_repo=raw["progress_repo"],
@@ -421,9 +450,19 @@ def load_config(path: Path) -> ControlConfig:
         caps=caps,
         mix=mix,
         sandbox=sandbox,
-        write_back=raw["write_back"],
+        write_back=write_back,
         exclusions=exclusions,
         targets=targets,
-        progress_repo_url=raw.get("progress_repo_url"),
-        ssh_key_file=Path(ssh_key_raw) if ssh_key_raw else None,
+        progress_repo_url=progress_repo_url,
+        ssh_key_file=ssh_key_file,
+        known_hosts_file=known_hosts_file,
+        gh_bin=gh_bin,
     )
+    eff_url = cfg.effective_progress_url()
+    if (
+        write_back == "direct"
+        and (eff_url.startswith("git@") or eff_url.lower().startswith("ssh://"))
+        and cfg.ssh_key_file is None
+    ):
+        raise ValidationError("direct write_back over SSH requires ssh_key_file to be configured")
+    return cfg

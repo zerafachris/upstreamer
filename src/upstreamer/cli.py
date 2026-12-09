@@ -66,36 +66,54 @@ def cmd_doctor(
         else:
             checks.append(f"agent {agent.name}: image digest + config_dir ok")
 
-    # 3. Direct-mode SSH deploy key + SSH URL check (progress repo never uses GH_TOKEN/GITHUB_TOKEN)
+    # 3. Direct-mode SSH deploy key + SSH URL + known_hosts check
     if cfg.write_back == "direct":
         progress_url = cfg.effective_progress_url()
         if progress_url.startswith(("http://", "https://")):
-            errors.append(
-                "direct write_back requires an SSH progress_repo_url (not http/https)"
-            )
+            errors.append("direct write_back requires an SSH progress_repo_url (not http/https)")
         if cfg.ssh_key_file is not None:
             if cfg.ssh_key_file.is_file():
                 checks.append("direct write_back: SSH deploy key file present")
             else:
                 errors.append(f"direct write_back: ssh_key_file missing ({cfg.ssh_key_file})")
+        elif progress_url.startswith("git@") or progress_url.lower().startswith("ssh://"):
+            errors.append(
+                "direct write_back: ssh_key_file must be configured for SSH progress_repo_url"
+            )
+        if cfg.known_hosts_file is not None:
+            if cfg.known_hosts_file.is_file():
+                checks.append("direct write_back: pinned known_hosts_file present")
+            else:
+                errors.append(
+                    f"direct write_back: known_hosts_file missing ({cfg.known_hosts_file})"
+                )
         else:
             warnings.append(
-                "direct write_back: ssh_key_file not set; ensure SSH deploy key is configured"
+                "direct write_back: known_hosts_file not set "
+                "(using StrictHostKeyChecking=accept-new)"
             )
 
     # 4. Token scope check via gh api -i user
     scanner = _build_scanner(cfg)
     if cfg.write_back == "pr" and github is None and os.environ.get(PROGRESS_TOKEN_ENV_VAR):
         token_checks: list[tuple[str, GitHubClient, str]] = [
-            ("github oss token", GitHubClient(scanner=scanner), "direct"),
+            ("github oss token", GitHubClient(scanner=scanner, gh_bin=cfg.gh_bin), "direct"),
             (
                 f"progress token ({PROGRESS_TOKEN_ENV_VAR})",
-                GitHubClient(scanner=scanner, token_env_var=PROGRESS_TOKEN_ENV_VAR),
+                GitHubClient(
+                    scanner=scanner, gh_bin=cfg.gh_bin, token_env_var=PROGRESS_TOKEN_ENV_VAR
+                ),
                 "pr",
             ),
         ]
     else:
-        token_checks = [("github token", github or GitHubClient(scanner=scanner), cfg.write_back)]
+        token_checks = [
+            (
+                "github token",
+                github or GitHubClient(scanner=scanner, gh_bin=cfg.gh_bin),
+                cfg.write_back,
+            )
+        ]
 
     for label, client, mode_for_check in token_checks:
         try:
@@ -111,7 +129,7 @@ def cmd_doctor(
             for e in report.errors:
                 errors.append(f"{label}: {e}")
         except GitHubError as exc:
-            errors.append(f"{label} check failed: {exc}")
+            errors.append(f"{label} check failed: {scanner.scrub(str(exc), max_chars=250)}")
 
     # 5. Pre-flight check readout
     try:
@@ -258,13 +276,15 @@ def cmd_run(
         print("Night mode is not enabled in v0.1.0; use --mode cron.", file=sys.stderr)
         return 2
     scanner = _build_scanner(cfg)
-    gh_oss = github or GitHubClient(scanner=scanner)
+    gh_oss = github or GitHubClient(scanner=scanner, gh_bin=cfg.gh_bin)
     if cfg.write_back == "pr":
         if progress_github is not None:
             gh_prog = progress_github
             checks = [(gh_oss, "direct"), (gh_prog, "pr")]
         elif os.environ.get(PROGRESS_TOKEN_ENV_VAR):
-            gh_prog = GitHubClient(scanner=scanner, token_env_var=PROGRESS_TOKEN_ENV_VAR)
+            gh_prog = GitHubClient(
+                scanner=scanner, gh_bin=cfg.gh_bin, token_env_var=PROGRESS_TOKEN_ENV_VAR
+            )
             checks = [(gh_oss, "direct"), (gh_prog, "pr")]
         else:
             gh_prog = gh_oss
@@ -346,6 +366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     progress_dir = args.progress_dir or _default_progress_dir(cfg)
+    scanner = _build_scanner(cfg)
     try:
         if args.command == "doctor":
             return cmd_doctor(cfg, progress_dir=progress_dir)
@@ -358,7 +379,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "run":
             return cmd_run(cfg, progress_dir=progress_dir, mode=args.mode, dry_run=args.dry_run)
     except Exception as exc:
-        print(f"Error: {scrub_summary(str(exc), max_chars=400)}", file=sys.stderr)
+        print(f"Error: {scanner.scrub(str(exc), max_chars=400)}", file=sys.stderr)
         return 1
     return 0
 

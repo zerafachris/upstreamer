@@ -13,7 +13,7 @@ from typing import Any
 
 from upstreamer.config import ControlConfig
 from upstreamer.github import GitHubClient
-from upstreamer.scan import ScanBlockedError, Scanner, scrub_summary
+from upstreamer.scan import ScanBlockedError, Scanner
 from upstreamer.validate import (
     ValidationError,
     is_allowed_progress_path,
@@ -26,6 +26,26 @@ from upstreamer.validate import (
 
 DEFAULT_LOCK_TTL_HOURS = 2
 MAX_PUSH_RETRIES = 3
+PROGRESS_TOKEN_ENV_VAR = "UPSTREAMER_PROGRESS_TOKEN"  # noqa: S105
+
+_GIT_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "XDG_CONFIG_HOME",
+    "GH_CONFIG_DIR",
+    "GH_HOST",
+)
 
 
 class LockHeldError(RuntimeError):
@@ -93,35 +113,72 @@ class ProgressRepo:
         self._pr_seq = 0
 
     def _git_env(self) -> dict[str, str]:
-        env = dict(os.environ)
+        env: dict[str, str] = {}
+        for key in _GIT_ENV_ALLOWLIST:
+            val = os.environ.get(key)
+            if val is not None:
+                env[key] = val
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_GLOBAL"] = "/dev/null"
         env["GIT_TERMINAL_PROMPT"] = "0"
         if self._cfg.write_back == "direct":
-            # In direct mode, progress repo uses SSH deploy key only, never GitHub API tokens.
-            env.pop("GH_TOKEN", None)
-            env.pop("GITHUB_TOKEN", None)
+            # In direct mode, progress repo uses SSH deploy key only, never GitHub API tokens
+            # or an ambient SSH agent socket.
             if self._cfg.ssh_key_file is not None:
                 key_q = shlex.quote(str(self._cfg.ssh_key_file))
-                env["GIT_SSH_COMMAND"] = (
-                    f"ssh -i {key_q} -o BatchMode=yes -o IdentitiesOnly=yes "
-                    f"-o StrictHostKeyChecking=accept-new"
-                )
+                ssh_parts = [
+                    "ssh",
+                    "-i",
+                    key_q,
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "IdentitiesOnly=yes",
+                ]
+                if self._cfg.known_hosts_file is not None:
+                    kh_q = shlex.quote(str(self._cfg.known_hosts_file))
+                    ssh_parts.extend(
+                        [
+                            "-o",
+                            f"UserKnownHostsFile={kh_q}",
+                            "-o",
+                            "StrictHostKeyChecking=yes",
+                        ]
+                    )
+                else:
+                    ssh_parts.extend(["-o", "StrictHostKeyChecking=accept-new"])
+                env["GIT_SSH_COMMAND"] = " ".join(ssh_parts)
+        elif self._cfg.write_back == "pr":
+            # Isolate progress-repo HTTPS push credentials to UPSTREAMER_PROGRESS_TOKEN when set.
+            prog_token = os.environ.get(PROGRESS_TOKEN_ENV_VAR, "").strip()
+            if prog_token:
+                env["GH_TOKEN"] = prog_token
+            else:
+                gh_tok = os.environ.get("GH_TOKEN", "").strip()
+                if gh_tok:
+                    env["GH_TOKEN"] = gh_tok
         return env
 
-    @staticmethod
-    def _git_base_flags() -> list[str]:
-        return [
+    def _git_base_flags(self) -> list[str]:
+        flags = [
             "git",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
             "-c",
+            "core.quotePath=false",
+            "-c",
             "commit.gpgSign=false",
             "-c",
             "protocol.ext.allow=never",
         ]
+        if self._cfg.write_back == "pr" and self._cfg.effective_progress_url().lower().startswith(
+            "https://"
+        ):
+            gh_q = shlex.quote(self._cfg.gh_bin)
+            flags.extend(["-c", f"credential.helper=!{gh_q} auth git-credential"])
+        return flags
 
     def _git(self, args: list[str], *, cwd: Path | None = None, check: bool = True) -> str:
         target = cwd or self.checkout_dir
@@ -135,7 +192,24 @@ class ProgressRepo:
             env=self._git_env(),
         )
         if check and proc.returncode != 0:
-            safe_err = scrub_summary(proc.stderr or "", max_chars=300)
+            safe_err = self._scanner.scrub(proc.stderr or "", max_chars=300)
+            raise RuntimeError(f"git {' '.join(args)} failed: {safe_err}")
+        return proc.stdout
+
+    def _git_bytes(self, args: list[str], *, cwd: Path | None = None, check: bool = True) -> bytes:
+        target = cwd or self.checkout_dir
+        cmd = [*self._git_base_flags(), "-C", str(target), *args]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=False,
+            check=False,
+            timeout=120,
+            env=self._git_env(),
+        )
+        if check and proc.returncode != 0:
+            err_text = (proc.stderr or b"").decode("utf-8", errors="replace")
+            safe_err = self._scanner.scrub(err_text, max_chars=300)
             raise RuntimeError(f"git {' '.join(args)} failed: {safe_err}")
         return proc.stdout
 
@@ -159,7 +233,7 @@ class ProgressRepo:
                 env=self._git_env(),
             )
             if proc.returncode != 0:
-                safe_err = scrub_summary(proc.stderr or "", max_chars=300)
+                safe_err = self._scanner.scrub(proc.stderr or "", max_chars=300)
                 raise RuntimeError(f"git clone failed: {safe_err}")
         else:
             self._git(["fetch", "origin", "main"])
@@ -253,7 +327,10 @@ class ProgressRepo:
             if dry_run:
                 return took_over
 
-            committed = self._commit_allowlisted(f"chore(lock): acquire lock for {run_id}")
+            committed = self._commit_allowlisted(
+                f"chore(lock): acquire lock for {run_id}",
+                only_paths=["state/lock.json"],
+            )
             if not committed:
                 return took_over
             if self._try_push_direct():
@@ -266,6 +343,41 @@ class ProgressRepo:
                 self.assert_valid()
         raise LockHeldError("failed to acquire shared lock after retries")
 
+    def renew_shared_lock(
+        self,
+        run_id: str,
+        *,
+        now: datetime | None = None,
+        ttl_hours: int = DEFAULT_LOCK_TTL_HOURS,
+        dry_run: bool = False,
+    ) -> bool:
+        """Extend the TTL of the currently held shared lock without staging unrelated files."""
+        validate_slug_part(run_id, "run_id")
+        if self._cfg.write_back == "pr" or dry_run:
+            return False
+        ts = now or datetime.now(UTC)
+        current = self.read_state("state/lock.json", {})
+        if current and current.get("run_id") != run_id:
+            raise LockHeldError(
+                f"cannot renew shared lock; held by run {current.get('run_id')} "
+                f"(runner={current.get('runner_id')})"
+            )
+        started = str(current.get("started") or _format_iso(ts))
+        lock_doc = {
+            "run_id": run_id,
+            "runner_id": self._cfg.runner_id,
+            "started": started,
+            "expires": _format_iso(ts + timedelta(hours=ttl_hours)),
+        }
+        self.write_state("state/lock.json", lock_doc)
+        if self._commit_allowlisted(
+            f"chore(lock): renew lock for {run_id}",
+            only_paths=["state/lock.json"],
+        ):
+            self._push_with_rebase_retry()
+            return True
+        return False
+
     def release_shared_lock(self, run_id: str, *, dry_run: bool = False) -> None:
         if self._cfg.write_back == "pr" or dry_run:
             return
@@ -273,7 +385,10 @@ class ProgressRepo:
         if current and current.get("run_id") != run_id:
             return
         self.write_state("state/lock.json", {})
-        if self._commit_allowlisted(f"chore(lock): release lock for {run_id}"):
+        if self._commit_allowlisted(
+            f"chore(lock): release lock for {run_id}",
+            only_paths=["state/lock.json"],
+        ):
             self._push_with_rebase_retry()
 
     def commit_and_write_back(
@@ -334,15 +449,34 @@ class ProgressRepo:
         out = self._git(["status", "--porcelain"])
         return bool(out.strip())
 
-    def _stage_allowlisted(self) -> list[str]:
-        status = self._git(["status", "--porcelain", "-uall"])
-        staged: list[str] = []
-        for line in status.splitlines():
-            if not line:
+    def _stage_allowlisted(self, *, only_paths: list[str] | None = None) -> list[str]:
+        if only_paths is not None:
+            staged: list[str] = []
+            for rel in only_paths:
+                if not is_allowed_progress_path(rel):
+                    raise ValidationError(f"refusing to stage non-allowlisted path: {rel!r}")
+                staged.append(rel)
+            if staged:
+                self._git(["add", "--", *staged])
+            return staged
+
+        raw = self._git_bytes(["status", "--porcelain", "-z", "-uall"])
+        staged = []
+        chunks = raw.split(b"\x00")
+        idx = 0
+        while idx < len(chunks):
+            entry = chunks[idx]
+            idx += 1
+            if not entry:
                 continue
-            rel = line[3:].strip()
-            if " -> " in rel:
-                rel = rel.split(" -> ", 1)[1]
+            text = entry.decode("utf-8", errors="surrogateescape")
+            if len(text) < 4:
+                continue
+            xy = text[:2]
+            rel = text[3:]
+            if "R" in xy or "C" in xy:
+                # Rename/copy entries are followed by the original path token.
+                idx += 1
             if not is_allowed_progress_path(rel):
                 raise ValidationError(f"refusing to stage non-allowlisted path: {rel!r}")
             staged.append(rel)
@@ -350,21 +484,34 @@ class ProgressRepo:
             self._git(["add", "--", *staged])
         return staged
 
-    def _commit_allowlisted(self, message: str) -> bool:
-        self.assert_valid()
-        staged = self._stage_allowlisted()
+    def _commit_allowlisted(
+        self,
+        message: str,
+        *,
+        only_paths: list[str] | None = None,
+    ) -> bool:
+        if only_paths is None:
+            self.assert_valid()
+        else:
+            # Clear any leftover staged paths so lock updates only commit lock state.
+            self._git(["reset", "HEAD"], check=False)
+        staged = self._stage_allowlisted(only_paths=only_paths)
         if not staged:
             return False
         # Check whether anything is actually staged after `git add`.
-        diff_cached = self._git(["diff", "--cached", "--name-only"]).strip()
+        diff_cached = self._git_bytes(["diff", "--cached", "--name-only", "-z"])
         if not diff_cached:
             return False
 
-        self._scanner.assert_clean_staged(
-            self.checkout_dir,
-            commit_message=message,
-            author_email=self._cfg.identity.commit_email,
-        )
+        try:
+            self._scanner.assert_clean_staged(
+                self.checkout_dir,
+                commit_message=message,
+                author_email=self._cfg.identity.commit_email,
+            )
+        except ScanBlockedError:
+            self._git(["reset", "HEAD"], check=False)
+            raise
         prev_head = self._git(["rev-parse", "HEAD"]).strip()
         self._git(["commit", "-m", message])
         try:
@@ -404,6 +551,7 @@ class ProgressRepo:
                         "-C",
                         str(self.checkout_dir),
                         "rebase",
+                        "--autostash",
                         "origin/main",
                     ],
                     capture_output=True,
@@ -414,8 +562,14 @@ class ProgressRepo:
                 )
                 if proc.returncode != 0:
                     self._git(["rebase", "--abort"], check=False)
-                    safe_err = scrub_summary(proc.stderr or "", max_chars=300)
+                    safe_err = self._scanner.scrub(proc.stderr or "", max_chars=300)
                     raise RuntimeError(f"git rebase origin/main failed: {safe_err}")
                 self.assert_valid()
-                self._scanner.assert_clean_git_commit(self.checkout_dir, ref="HEAD")
+                revs = [
+                    r.strip()
+                    for r in self._git(["rev-list", "origin/main..HEAD"]).splitlines()
+                    if r.strip()
+                ]
+                for rev in revs:
+                    self._scanner.assert_clean_git_commit(self.checkout_dir, ref=rev)
         raise RuntimeError("direct push failed after rebase retries")
