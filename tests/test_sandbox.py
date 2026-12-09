@@ -187,6 +187,9 @@ def test_detect_install_and_test_commands(tmp_path: Path) -> None:
     rust = tmp_path / "rust"
     rust.mkdir()
     (rust / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+    (rust / "Cargo.lock").write_text(
+        '[[package]]\nname = "x"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
     assert detect_install_command(rust) == ["cargo", "fetch", "--locked"]
     assert detect_test_command(rust) == ["cargo", "test", "--offline"]
 

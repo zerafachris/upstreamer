@@ -285,24 +285,18 @@ class GitHubClient:
         for entry in repos:
             full_name = str(entry.get("full_name") or "")
             is_private = bool(entry.get("private"))
+            if write_back == "direct" and is_private:
+                errors.append(
+                    "fine-grained token has access to a private repository; "
+                    "direct mode requires public-only scope"
+                )
+                return
             perms = entry.get("permissions")
             if not isinstance(perms, dict):
-                if write_back == "direct" and is_private:
-                    errors.append(
-                        "fine-grained token returned private repository "
-                        "without permissions metadata"
-                    )
-                    return
                 continue
             has_write = bool(perms.get("push") or perms.get("admin") or perms.get("maintain"))
             if not has_write:
                 continue
-            if write_back == "direct" and is_private:
-                errors.append(
-                    "fine-grained token has push access to a private repository; "
-                    "direct mode requires public-only scope"
-                )
-                return
             if write_back == "pr" and expected_progress:
                 if full_name.lower() != expected_progress:
                     errors.append(
@@ -477,8 +471,12 @@ class GitHubClient:
                     if body:
                         loc = f"{path}:{line}" if line else path
                         inline_comments.append(f"{loc}: {body}")
-        except (GitHubError, json.JSONDecodeError):
+        except GitHubNotFoundError:
             pass
+        except json.JSONDecodeError as exc:
+            raise GitHubError(
+                f"malformed inline review comments response for {owner}/{name}#{number}"
+            ) from exc
 
         return {
             "title": str(view.get("title") or "")[:500],

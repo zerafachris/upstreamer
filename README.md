@@ -57,7 +57,7 @@ Commands:
 | `upstreamer doctor --config <path>` | Verify config schema, sandbox preflight, progress-repo allowlist/schemas, SSH deploy-key/host-key setup, and GitHub token scopes. |
 | `upstreamer init --config <path>` | Initialize the progress repository skeleton (`state/*.json`, `README.md` showcase markers) in `--progress-dir`. |
 | `upstreamer run --config <path> [--mode cron] [--dry-run]` | Run one scheduled contribution/maintenance cycle. `--dry-run` skips fork pushes, PR creation/comments, and progress-repo pushes. |
-| `upstreamer status --config <path>` | Print a JSON summary of tracked PRs, pending queue items, exclusions, and lock state. |
+| `upstreamer status --config <path>` | Print a summary of tracked PRs, pending queue items, exclusions, and lock state. |
 | `upstreamer readme --config <path> [--write]` | Render the `README.md` showcase block (prints to stdout, or updates `README.md` in place with `--write`). |
 
 ## Configuration
@@ -103,9 +103,9 @@ known_hosts_file: /etc/example/github_known_hosts
 
 Only allowlisted paths are permitted inside the progress repository:
 
-- `README.md` — Contains `<!-- UPSTREAMER:START -->` and `<!-- UPSTREAMER:END -->` markers updated automatically.
+- `README.md` — Contains `<!-- upstreamer:start -->` and `<!-- upstreamer:end -->` markers updated automatically.
 - `state/prs.json`, `state/queue.json`, `state/excluded.json`, `state/usage.json`, `state/lock.json` — JSON-schema-validated state files.
-- `tasks/<task-id>/{SPEC,NOTES,REPORT}.md` — Bounded markdown notes per task.
+- `tasks/<task-id>/{SPEC,NOTES,DONE}.md` — Bounded markdown notes per task.
 - `runs/<YYYY-MM-DD>/<run-id>.md` — Per-run summary reports.
 
 ## Development & Verification

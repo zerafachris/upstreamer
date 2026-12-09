@@ -149,14 +149,16 @@ class ProgressRepo:
                     ssh_parts.extend(["-o", "StrictHostKeyChecking=accept-new"])
                 env["GIT_SSH_COMMAND"] = " ".join(ssh_parts)
         elif self._cfg.write_back == "pr":
-            # Isolate progress-repo HTTPS push credentials to UPSTREAMER_PROGRESS_TOKEN when set.
-            prog_token = os.environ.get(PROGRESS_TOKEN_ENV_VAR, "").strip()
-            if prog_token:
-                env["GH_TOKEN"] = prog_token
-            else:
-                gh_tok = os.environ.get("GH_TOKEN", "").strip()
-                if gh_tok:
-                    env["GH_TOKEN"] = gh_tok
+            # Isolate progress-repo HTTPS push credentials:
+            # UPSTREAMER_PROGRESS_TOKEN -> GH_TOKEN -> GITHUB_TOKEN.
+            resolved_token = (
+                os.environ.get(PROGRESS_TOKEN_ENV_VAR, "").strip()
+                or os.environ.get("GH_TOKEN", "").strip()
+                or os.environ.get("GITHUB_TOKEN", "").strip()
+            )
+            if resolved_token:
+                env["GH_TOKEN"] = resolved_token
+                env.pop("GH_CONFIG_DIR", None)
         return env
 
     def _git_base_flags(self) -> list[str]:
@@ -172,6 +174,8 @@ class ProgressRepo:
             "commit.gpgSign=false",
             "-c",
             "protocol.ext.allow=never",
+            "-c",
+            "credential.helper=",
         ]
         if self._cfg.write_back == "pr" and self._cfg.effective_progress_url().lower().startswith(
             "https://"

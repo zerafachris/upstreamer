@@ -87,7 +87,6 @@ REPO_AGENT_CONFIG_RELPATHS_LOWER: frozenset[str] = frozenset(
 MAX_REQUIREMENTS_FILE_BYTES = 256 * 1024
 MAX_LOCKFILE_BYTES = 4 * 1024 * 1024
 
-_CARGO_SOURCE_RE = re.compile(r'^\s*source\s*=\s*"([^"]+)"', re.M)
 _ALLOWED_CARGO_SOURCES = frozenset(
     {
         "registry+https://github.com/rust-lang/crates.io-index",
@@ -95,6 +94,15 @@ _ALLOWED_CARGO_SOURCES = frozenset(
     }
 )
 _ALLOWED_NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
+_SAFE_NPM_SPEC_RE = re.compile(r"^[~^><=0-9A-Za-z.*+ _|-]+$")
+_UNSAFE_NPM_SPEC_TOKENS = ("://", ":", "/", "\\", "@", "`", "$", ";", "&")
+_NPM_DEP_MAP_KEYS = (
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+)
+_NPM_NESTED_MAP_KEYS = ("overrides", "resolutions")
 
 _SAFE_PEP508_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
@@ -327,12 +335,21 @@ def parse_safe_pep508_requirements(lines: Iterable[str]) -> list[str]:
     return parsed
 
 
+def _is_dir_entry_symlink(seg: str, *, dir_fd: int) -> bool:
+    try:
+        st = os.lstat(seg, dir_fd=dir_fd)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode)
+
+
 def read_repo_regular_file(
     repo_dir: Path,
     rel: str,
     *,
     max_bytes: int,
     reject_symlinks: bool = True,
+    truncate: bool = False,
 ) -> bytes | None:
     """Safely read a regular file inside repo_dir without following symlinks or unbounded reads."""
     parts = [p for p in rel.split("/") if p]
@@ -352,10 +369,11 @@ def read_repo_regular_file(
                     dir_fd=dir_fd,
                 )
             except OSError as exc:
-                if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                if exc.errno == errno.ENOENT:
                     return None
-                if exc.errno == errno.ELOOP:
-                    if reject_symlinks:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    is_sym = exc.errno == errno.ELOOP or _is_dir_entry_symlink(seg, dir_fd=dir_fd)
+                    if is_sym and reject_symlinks:
                         raise NeedsNetworkBuildError(
                             f"needs-network-build: symlinked directory in {rel}"
                         ) from exc
@@ -391,17 +409,18 @@ def read_repo_regular_file(
                         f"needs-network-build: non-regular file {rel} is disallowed"
                     )
                 return None
-            if st.st_size > max_bytes:
+            if not truncate and st.st_size > max_bytes:
                 raise NeedsNetworkBuildError(f"needs-network-build: {rel} exceeds size limit")
             chunks: list[bytes] = []
             total = 0
-            while total <= max_bytes:
-                chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            limit = max_bytes if truncate else max_bytes + 1
+            while total < limit:
+                chunk = os.read(fd, min(65536, limit - total))
                 if not chunk:
                     break
                 chunks.append(chunk)
                 total += len(chunk)
-            if total > max_bytes:
+            if not truncate and total > max_bytes:
                 raise NeedsNetworkBuildError(f"needs-network-build: {rel} exceeds size limit")
             return b"".join(chunks)
         finally:
@@ -428,10 +447,12 @@ def _is_repo_regular_file(repo_dir: Path, rel: str, *, reject_symlinks: bool = T
                     dir_fd=dir_fd,
                 )
             except OSError as exc:
-                if exc.errno == errno.ELOOP and reject_symlinks:
-                    raise NeedsNetworkBuildError(
-                        f"needs-network-build: symlinked directory in {rel}"
-                    ) from exc
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR) and reject_symlinks:
+                    is_sym = exc.errno == errno.ELOOP or _is_dir_entry_symlink(seg, dir_fd=dir_fd)
+                    if is_sym:
+                        raise NeedsNetworkBuildError(
+                            f"needs-network-build: symlinked directory in {rel}"
+                        ) from exc
                 return False
             os.close(dir_fd)
             dir_fd = next_fd
@@ -465,44 +486,228 @@ def _repo_entry_exists(repo_dir: Path, rel: str) -> bool:
     return True
 
 
+def _validate_npm_version_spec(spec: Any, *, source: str) -> None:
+    if not isinstance(spec, str):
+        raise NeedsNetworkBuildError(
+            f"needs-network-build: non-string dependency specifier in {source}"
+        )
+    cleaned = spec.strip()
+    if (
+        not cleaned
+        or any(tok in cleaned for tok in _UNSAFE_NPM_SPEC_TOKENS)
+        or not _SAFE_NPM_SPEC_RE.match(cleaned)
+    ):
+        raise NeedsNetworkBuildError(
+            f"needs-network-build: non-registry dependency specifier in {source}"
+        )
+
+
+def _validate_npm_nested_map(mapping: Any, *, source: str) -> None:
+    if not isinstance(mapping, dict):
+        raise NeedsNetworkBuildError(f"needs-network-build: malformed overrides map in {source}")
+    for val in mapping.values():
+        if isinstance(val, dict):
+            _validate_npm_nested_map(val, source=source)
+        else:
+            _validate_npm_version_spec(val, source=source)
+
+
+def _validate_npm_package_maps(doc: dict[str, Any], *, source: str) -> None:
+    for key in _NPM_DEP_MAP_KEYS:
+        if key not in doc:
+            continue
+        dep_map = doc[key]
+        if not isinstance(dep_map, dict):
+            raise NeedsNetworkBuildError(f"needs-network-build: malformed {key} in {source}")
+        for spec in dep_map.values():
+            _validate_npm_version_spec(spec, source=source)
+    for key in _NPM_NESTED_MAP_KEYS:
+        if key not in doc:
+            continue
+        _validate_npm_nested_map(doc[key], source=source)
+
+
+def _validate_npm_package_json(raw: bytes) -> None:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise NeedsNetworkBuildError("needs-network-build: invalid package.json") from exc
+    if not isinstance(doc, dict):
+        raise NeedsNetworkBuildError("needs-network-build: invalid package.json")
+    _validate_npm_package_maps(doc, source="package.json")
+
+
+def _validate_npm_resolved_url(resolved: Any, *, allow_local_link: bool = False) -> None:
+    if not isinstance(resolved, str) or not resolved:
+        raise NeedsNetworkBuildError(
+            "needs-network-build: missing or non-string resolved URL in package-lock.json"
+        )
+    if allow_local_link:
+        if (
+            resolved.startswith("/")
+            or ":" in resolved
+            or "\\" in resolved
+            or ".." in resolved.split("/")
+        ):
+            raise NeedsNetworkBuildError(
+                "needs-network-build: unsafe workspace link path in package-lock.json"
+            )
+        return
+    if not resolved.startswith(_ALLOWED_NPM_REGISTRY_PREFIX):
+        raise NeedsNetworkBuildError(
+            "needs-network-build: non-standard registry URL in package-lock.json"
+        )
+
+
+def _validate_npm_v1_dependencies(deps: Any) -> None:
+    if not isinstance(deps, dict):
+        raise NeedsNetworkBuildError(
+            "needs-network-build: malformed dependencies in package-lock.json"
+        )
+    for entry in deps.values():
+        if not isinstance(entry, dict):
+            raise NeedsNetworkBuildError(
+                "needs-network-build: malformed dependency entry in package-lock.json"
+            )
+        if "version" in entry:
+            _validate_npm_version_spec(entry["version"], source="package-lock.json")
+        if entry.get("bundled") is not True:
+            _validate_npm_resolved_url(entry.get("resolved"))
+        elif "resolved" in entry:
+            _validate_npm_resolved_url(entry["resolved"])
+        if "dependencies" in entry:
+            _validate_npm_v1_dependencies(entry["dependencies"])
+
+
 def _validate_npm_lockfile(raw: bytes) -> None:
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise NeedsNetworkBuildError("needs-network-build: invalid package-lock.json") from exc
     if not isinstance(doc, dict):
-        return
+        raise NeedsNetworkBuildError("needs-network-build: invalid package-lock.json")
 
-    def _walk(node: Any) -> None:
-        if isinstance(node, dict):
-            resolved = node.get("resolved")
-            if isinstance(resolved, str) and resolved:
-                if not resolved.startswith(_ALLOWED_NPM_REGISTRY_PREFIX):
-                    raise NeedsNetworkBuildError(
-                        "needs-network-build: non-standard registry URL in package-lock.json"
-                    )
-            for v in node.values():
-                if isinstance(v, dict | list):
-                    _walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                if isinstance(item, dict | list):
-                    _walk(item)
+    if "packages" in doc:
+        packages = doc["packages"]
+        if not isinstance(packages, dict):
+            raise NeedsNetworkBuildError(
+                "needs-network-build: malformed packages map in package-lock.json"
+            )
+        for pkg_path, entry in packages.items():
+            if not isinstance(entry, dict):
+                raise NeedsNetworkBuildError(
+                    "needs-network-build: malformed package entry in package-lock.json"
+                )
+            if pkg_path == "":
+                _validate_npm_package_maps(entry, source="package-lock.json")
+                if "resolved" in entry:
+                    _validate_npm_resolved_url(entry["resolved"])
+                continue
+            if "version" in entry:
+                _validate_npm_version_spec(entry["version"], source="package-lock.json")
+            if entry.get("link") is True:
+                if "resolved" in entry:
+                    _validate_npm_resolved_url(entry["resolved"], allow_local_link=True)
+            else:
+                _validate_npm_resolved_url(entry.get("resolved"))
 
-    _walk(doc)
+    if "dependencies" in doc:
+        _validate_npm_v1_dependencies(doc["dependencies"])
 
 
 def _validate_cargo_lockfile(raw: bytes) -> None:
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise NeedsNetworkBuildError("needs-network-build: invalid Cargo.lock") from exc
-    for match in _CARGO_SOURCE_RE.finditer(text):
-        src = match.group(1).strip()
-        if src not in _ALLOWED_CARGO_SOURCES:
+    if not isinstance(doc, dict):
+        raise NeedsNetworkBuildError("needs-network-build: invalid Cargo.lock")
+
+    packages = doc.get("package")
+    if packages is not None:
+        if not isinstance(packages, list):
             raise NeedsNetworkBuildError(
-                "needs-network-build: non-crates.io dependency source in Cargo.lock"
+                "needs-network-build: malformed package list in Cargo.lock"
             )
+        for pkg in packages:
+            if not isinstance(pkg, dict):
+                raise NeedsNetworkBuildError(
+                    "needs-network-build: malformed package entry in Cargo.lock"
+                )
+            if "source" in pkg:
+                src = pkg["source"]
+                if not isinstance(src, str) or src.strip() not in _ALLOWED_CARGO_SOURCES:
+                    raise NeedsNetworkBuildError(
+                        "needs-network-build: non-crates.io dependency source in Cargo.lock"
+                    )
+
+    patch_section = doc.get("patch")
+    if isinstance(patch_section, dict):
+        for entries in patch_section.values():
+            if not isinstance(entries, list):
+                raise NeedsNetworkBuildError("needs-network-build: malformed patch in Cargo.lock")
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise NeedsNetworkBuildError(
+                        "needs-network-build: malformed patch entry in Cargo.lock"
+                    )
+                if "source" in entry:
+                    src = entry["source"]
+                    if not isinstance(src, str) or src.strip() not in _ALLOWED_CARGO_SOURCES:
+                        raise NeedsNetworkBuildError(
+                            "needs-network-build: non-crates.io patch source in Cargo.lock"
+                        )
+
+
+def _validate_cargo_dep_table(table: Any) -> None:
+    if not isinstance(table, dict):
+        raise NeedsNetworkBuildError(
+            "needs-network-build: malformed dependency table in Cargo.toml"
+        )
+    for spec in table.values():
+        if isinstance(spec, dict):
+            if any(k in spec for k in ("git", "branch", "tag", "rev")):
+                raise NeedsNetworkBuildError(
+                    "needs-network-build: git dependency in Cargo.toml is disallowed"
+                )
+            if "registry" in spec:
+                reg = spec["registry"]
+                if not isinstance(reg, str) or reg.strip() != "crates-io":
+                    raise NeedsNetworkBuildError(
+                        "needs-network-build: custom registry in Cargo.toml is disallowed"
+                    )
+            if "registry-index" in spec:
+                reg_idx = spec["registry-index"]
+                if not isinstance(reg_idx, str) or reg_idx.strip() not in _ALLOWED_CARGO_SOURCES:
+                    raise NeedsNetworkBuildError(
+                        "needs-network-build: custom registry-index in Cargo.toml is disallowed"
+                    )
+
+
+def _validate_cargo_manifest(raw: bytes) -> None:
+    try:
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise NeedsNetworkBuildError("needs-network-build: invalid Cargo.toml") from exc
+    if not isinstance(doc, dict):
+        raise NeedsNetworkBuildError("needs-network-build: invalid Cargo.toml")
+    if "patch" in doc or "replace" in doc:
+        raise NeedsNetworkBuildError(
+            "needs-network-build: [patch]/[replace] in Cargo.toml is disallowed"
+        )
+    for dep_key in ("dependencies", "dev-dependencies", "build-dependencies"):
+        if dep_key in doc:
+            _validate_cargo_dep_table(doc[dep_key])
+    workspace = doc.get("workspace")
+    if isinstance(workspace, dict) and "dependencies" in workspace:
+        _validate_cargo_dep_table(workspace["dependencies"])
+    target = doc.get("target")
+    if isinstance(target, dict):
+        for cfg_table in target.values():
+            if isinstance(cfg_table, dict):
+                for dep_key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    if dep_key in cfg_table:
+                        _validate_cargo_dep_table(cfg_table[dep_key])
 
 
 def _pip_install_args(reqs: list[str]) -> list[str]:
@@ -573,8 +778,14 @@ def detect_install_command(repo_dir: Path) -> list[str] | None:
         lock_raw = read_repo_regular_file(
             repo_dir, "package-lock.json", max_bytes=MAX_LOCKFILE_BYTES, reject_symlinks=True
         )
-        if lock_raw is not None:
-            _validate_npm_lockfile(lock_raw)
+        if lock_raw is None:
+            raise NeedsNetworkBuildError("needs-network-build: unreadable package-lock.json")
+        _validate_npm_lockfile(lock_raw)
+        pkg_raw = read_repo_regular_file(
+            repo_dir, "package.json", max_bytes=MAX_REQUIREMENTS_FILE_BYTES, reject_symlinks=True
+        )
+        if pkg_raw is not None:
+            _validate_npm_package_json(pkg_raw)
         return [
             "npm",
             "ci",
@@ -583,19 +794,9 @@ def detect_install_command(repo_dir: Path) -> list[str] | None:
             f"--registry={_ALLOWED_NPM_REGISTRY_PREFIX}",
         ]
     if _is_repo_regular_file(repo_dir, "package.json", reject_symlinks=True):
-        if _repo_entry_exists(repo_dir, ".npmrc"):
-            raise NeedsNetworkBuildError(
-                "needs-network-build: repo .npmrc is disallowed during networked install"
-            )
-        return [
-            "npm",
-            "install",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-            "--userconfig=/dev/null",
-            f"--registry={_ALLOWED_NPM_REGISTRY_PREFIX}",
-        ]
+        raise NeedsNetworkBuildError(
+            "needs-network-build: package-lock.json is required for networked npm install"
+        )
     req_raw = read_repo_regular_file(
         repo_dir, "requirements.txt", max_bytes=MAX_REQUIREMENTS_FILE_BYTES, reject_symlinks=True
     )
@@ -626,11 +827,20 @@ def detect_install_command(repo_dir: Path) -> list[str] | None:
             raise NeedsNetworkBuildError(
                 "needs-network-build: repo .cargo/config is disallowed during networked install"
             )
+        cargo_toml_raw = read_repo_regular_file(
+            repo_dir, "Cargo.toml", max_bytes=MAX_REQUIREMENTS_FILE_BYTES, reject_symlinks=True
+        )
+        if cargo_toml_raw is None:
+            raise NeedsNetworkBuildError("needs-network-build: unreadable Cargo.toml")
+        _validate_cargo_manifest(cargo_toml_raw)
         cargo_lock_raw = read_repo_regular_file(
             repo_dir, "Cargo.lock", max_bytes=MAX_LOCKFILE_BYTES, reject_symlinks=True
         )
-        if cargo_lock_raw is not None:
-            _validate_cargo_lockfile(cargo_lock_raw)
+        if cargo_lock_raw is None:
+            raise NeedsNetworkBuildError(
+                "needs-network-build: Cargo.lock is required for networked cargo fetch"
+            )
+        _validate_cargo_lockfile(cargo_lock_raw)
         return ["cargo", "fetch", "--locked"]
     return None
 

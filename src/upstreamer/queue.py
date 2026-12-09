@@ -258,7 +258,9 @@ def _collect_local_policy_files(workdir: Path) -> dict[str, str]:
             if not any(low.startswith(pref) for pref in _LOCAL_POLICY_PREFIXES):
                 continue
             rel = f"{prefix}{entry.name}"
-            raw = read_repo_regular_file(root, rel, max_bytes=32_768, reject_symlinks=False)
+            raw = read_repo_regular_file(
+                root, rel, max_bytes=32_768, reject_symlinks=False, truncate=True
+            )
             if raw:
                 found[rel] = raw.decode("utf-8", errors="replace")
     return found
@@ -994,17 +996,20 @@ class CronRunner:
             None,
         )
 
-        # Fetch review comments and failing CI checks from GitHub.
-        fb_data: dict[str, Any] = {}
+        # Fetch review comments and failing CI checks from GitHub (fail closed on errors).
         try:
             fb_data = self._github.fetch_pr_feedback(repo, pr_number)
         except Exception as exc:
+            safe_err = self._scanner.scrub(str(exc), max_chars=200)
             logger.warning(
                 "could not fetch PR feedback for %s#%s: %s",
                 repo,
                 pr_number,
-                self._scanner.scrub(str(exc), max_chars=200),
+                safe_err,
             )
+            task["status"] = "blocked"
+            events.append(f"Maintain {task_id} blocked: could not verify PR feedback: {safe_err}")
+            return "failed", "none"
 
         # Enforce maintainer AI-rejection policy on PR feedback.
         maintainer_comments = [
@@ -1282,6 +1287,8 @@ class CronRunner:
             "commit.gpgSign=false",
             "-c",
             "protocol.ext.allow=never",
+            "-c",
+            "credential.helper=",
         ]
         if url.lower().startswith("https://"):
             gh_q = shlex.quote(self._cfg.gh_bin)
