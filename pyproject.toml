@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=75.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "upstreamer"
+version = "0.1.0"
+description = "Public OSS contribution runner using containerized AI coding agents and a git progress repository."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "zerafachris" }]
+requires-python = ">=3.12"
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "PyYAML==6.0.2",
+  "jsonschema==4.23.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/zerafachris/upstreamer"
+Repository = "https://github.com/zerafachris/upstreamer"
+Issues = "https://github.com/zerafachris/upstreamer/issues"
+
+[project.optional-dependencies]
+dev = [
+  "pytest==8.3.5",
+  "ruff==0.9.9",
+  "setuptools==75.8.0",
+]
+
+[project.scripts]
+upstreamer = "upstreamer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+upstreamer = ["prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP", "S"]
+ignore = ["S603", "S607"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106", "S108"]

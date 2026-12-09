@@ -1,0 +1,13 @@
+repos:
+  - repo: local
+    hooks:
+      - id: leak-check
+        name: Generic and local deny-list leak check
+        entry: python3 scripts/leak_check.py
+        language: system
+        stages: [pre-commit, pre-push]
+      - id: ruff-check
+        name: Ruff lint
+        entry: ruff check
+        language: system
+        types: [python]

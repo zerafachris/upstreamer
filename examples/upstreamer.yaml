@@ -1,0 +1,49 @@
+identity:
+  github_user: example
+  commit_email: 12345+example@users.noreply.github.com
+runner_id: runner-a
+progress_repo: example/upstreamer-log
+agents:
+  - name: opencode
+    image: ghcr.io/example/upstreamer-agent-opencode@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    command: [opencode, run]
+    config_dir: /etc/example/agents/opencode
+modes:
+  cron:
+    time_budget_min: 45
+    max_new_prs: 1
+    max_followups: 10
+  # Reserved for a future release (currently disabled; only `cron` mode is supported):
+  night:
+    until: "07:00"
+    max_new_prs: 4
+caps:
+  new_prs_24h: 10
+  open_prs_per_repo: 2
+  repo_cooldown_days: 7
+  min_confidence: 8
+mix:
+  contribute: 0.5
+  maintain: 0.5
+sandbox:
+  engine: podman
+  scratch: /var/lib/example/scratch
+  test_image: ghcr.io/example/upstreamer-test-py312@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+  memory: 2g
+  cpus: 2
+  pids: 512
+  timeout_min: 20
+  preflight:
+    max_load1: 12
+    min_mem_available_mib: 2048
+write_back: direct
+ssh_key_file: /etc/example/progress_deploy_key
+# Optional: pin GitHub SSH host keys to enforce StrictHostKeyChecking=yes
+# known_hosts_file: /etc/example/github_known_hosts
+exclusions:
+  orgs: []
+  email_domains: []
+  deny_list_file: /etc/example/deny-list.txt
+targets:
+  include_topics: [python, data]
+  exclude_repos: []
