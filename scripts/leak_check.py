@@ -31,6 +31,7 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 NOREPLY_SUFFIX = "@users.noreply.github.com"
+BUILTIN_ALLOWED_EMAILS = frozenset({"git@github.com"})
 
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6_CANDIDATE_RE = re.compile(
@@ -112,7 +113,7 @@ def scan_text(
 
     for match in EMAIL_RE.finditer(text):
         email = match.group(0).lower()
-        if email in allowed or email.endswith(NOREPLY_SUFFIX):
+        if email in allowed or email in BUILTIN_ALLOWED_EMAILS or email.endswith(NOREPLY_SUFFIX):
             continue
         findings.append("non-noreply email address found")
         break
