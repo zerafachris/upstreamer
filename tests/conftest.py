@@ -24,4 +24,6 @@ def pytest_configure(config: pytest.Config) -> None:
         and is_forbidden_scratch_path(Path(tempfile.gettempdir()))
         and not is_forbidden_scratch_path(config.rootpath)
     ):
-        config.option.basetemp = str(config.rootpath / ".pytest_cache" / "tmp")
+        cache_dir = config.rootpath / ".pytest_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        config.option.basetemp = str(cache_dir / "tmp")
