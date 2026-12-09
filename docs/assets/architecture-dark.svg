@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-label="upstreamer architecture and trust boundary (dark)">
+  <defs>
+    <marker id="upstreamer-arch-dark-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2DD4BF" />
+    </marker>
+    <marker id="upstreamer-arch-dark-arrow-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8B949E" />
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="499" rx="12" fill="#0D1117" stroke="#30363D" />
+
+  <!-- ZONE 1: HOST CONTROL PLANE -->
+  <rect x="24" y="22" width="1152" height="172" rx="10" fill="#161B22" stroke="#30363D" />
+  <text x="44" y="49" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="1.1" fill="#2DD4BF">HOST CONTROL PLANE (TRUSTED)</text>
+  <rect x="876" y="33" width="280" height="24" rx="12" fill="#0D1117" stroke="#30363D" />
+  <text x="1016" y="49" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#8B949E">Tokens · policy · leak scan · git push</text>
+
+  <rect x="44" y="68" width="234" height="106" rx="8" fill="#0D1117" stroke="#30363D" />
+  <text x="60" y="94" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#E6EDF3">upstreamer.yaml</text>
+  <text x="60" y="116" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#8B949E">Local control file (outside log)</text>
+  <text x="60" y="136" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#8B949E">targets · caps · @sha256 pins</text>
+  <text x="60" y="156" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#8B949E">write_back: direct | pr</text>
+
+  <line x1="278" y1="121" x2="318" y2="121" stroke="#8B949E" stroke-width="2" marker-end="url(#upstreamer-arch-dark-arrow-muted)" />
+
+  <rect x="322" y="68" width="244" height="106" rx="8" fill="#0D1117" stroke="#6B4A10" stroke-width="1.6" />
+  <rect x="338" y="80" width="96" height="20" rx="4" fill="#271D0B" />
+  <text x="386" y="94" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#F59E0B">FAIL-CLOSED</text>
+  <text x="338" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#E6EDF3">Policy &amp; Repo Gate</text>
+  <text x="338" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8B949E">AI-contribution ban &amp; CLA checks</text>
+  <text x="338" y="156" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#8B949E">pre-clone + post-clone · refs</text>
+
+  <rect x="618" y="68" width="244" height="106" rx="8" fill="#0D1117" stroke="#6B4A10" stroke-width="1.6" />
+  <rect x="634" y="80" width="114" height="20" rx="4" fill="#271D0B" />
+  <text x="691" y="94" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#F59E0B">OUTBOUND GATE</text>
+  <text x="634" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#E6EDF3">Leak Scanner</text>
+  <text x="634" y="138" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#8B949E">scripts/leak_check.py</text>
+  <text x="634" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8B949E">Secrets, emails, private IPs, paths</text>
+
+  <line x1="862" y1="121" x2="902" y2="121" stroke="#2DD4BF" stroke-width="2.2" marker-end="url(#upstreamer-arch-dark-arrow)" />
+
+  <rect x="906" y="68" width="250" height="106" rx="8" fill="#0F2928" stroke="#1F5E59" stroke-width="1.6" />
+  <text x="922" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#E6EDF3">PRs &amp; upstreamer-log</text>
+  <text x="922" y="116" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8B949E">Fork push + PR via public GH_TOKEN</text>
+  <text x="922" y="136" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#2DD4BF">state/*.json · tasks/ · runs/</text>
+  <text x="922" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8B949E">Updates README showcase markers</text>
+
+  <!-- TRUST BOUNDARY DIVIDER -->
+  <line x1="24" y1="234" x2="1176" y2="234" stroke="#F59E0B" stroke-width="1.6" stroke-dasharray="7 5" opacity="0.85" />
+  <rect x="268" y="220" width="664" height="28" rx="14" fill="#0D1117" stroke="#6B4A10" stroke-width="1.4" />
+  <text x="600" y="238" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="700" fill="#F59E0B">TRUST BOUNDARY · ROOTLESS PODMAN (--cap-drop=ALL · --read-only · --userns=keep-id)</text>
+
+  <!-- ZONE 2: ROOTLESS PODMAN SANDBOX -->
+  <rect x="24" y="280" width="1152" height="198" rx="10" fill="#161B22" stroke="#1F5E59" stroke-width="1.4" />
+  <text x="44" y="302" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.8" font-weight="700" letter-spacing="1" fill="#8B949E">UNTRUSTED UPSTREAM CODE EXECUTION (ROOTLESS CONTAINERS)</text>
+
+  <!-- Arrows crossing cleanly outside the central pill -->
+  <path d="M 444 174 V 188 H 212 V 308" fill="none" stroke="#2DD4BF" stroke-width="2.2" marker-end="url(#upstreamer-arch-dark-arrow)" />
+  <rect x="44" y="246" width="156" height="20" rx="4" fill="#0D1117" />
+  <text x="122" y="260" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#8B949E">approved shallow clone</text>
+
+  <path d="M 988 312 V 188 H 740 V 180" fill="none" stroke="#2DD4BF" stroke-width="2.2" marker-end="url(#upstreamer-arch-dark-arrow)" />
+  <rect x="1000" y="246" width="166" height="20" rx="4" fill="#0D1117" />
+  <text x="1083" y="260" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#8B949E">verified patch + report</text>
+
+  <!-- Phase 1 -->
+  <rect x="44" y="314" width="336" height="144" rx="8" fill="#0D1117" stroke="#30363D" />
+  <rect x="60" y="327" width="124" height="20" rx="4" fill="#161B22" stroke="#30363D" />
+  <text x="122" y="341" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#8B949E">PHASE 1 · ONLINE</text>
+  <text x="60" y="368" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#E6EDF3">Dependency Install Container</text>
+  <text x="60" y="390" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#8B949E">• Outbound network for package registries</text>
+  <text x="60" y="410" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#2DD4BF">• Writes /opt/upstreamer-deps</text>
+  <text x="60" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#8B949E">• Zero host credentials or GitHub tokens</text>
+
+  <line x1="380" y1="386" x2="424" y2="386" stroke="#2DD4BF" stroke-width="2" marker-end="url(#upstreamer-arch-dark-arrow)" />
+  <text x="403" y="376" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#8B949E">:ro</text>
+
+  <!-- Phase 2A -->
+  <rect x="428" y="314" width="346" height="144" rx="8" fill="#0D1117" stroke="#1F5E59" stroke-width="1.6" />
+  <rect x="444" y="327" width="168" height="20" rx="4" fill="#0F2928" />
+  <text x="528" y="341" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#2DD4BF">PHASE 2A · AGENT SANDBOX</text>
+  <text x="444" y="368" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#E6EDF3">Read-Only Agent Container</text>
+  <text x="444" y="390" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#8B949E">• Digest-pinned coding agent (@sha256)</text>
+  <text x="444" y="410" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#2DD4BF">• Upstream .git over-mounted :ro</text>
+  <text x="444" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#8B949E">• Repo agent configs stripped &amp; restored</text>
+
+  <line x1="774" y1="386" x2="818" y2="386" stroke="#2DD4BF" stroke-width="2" marker-end="url(#upstreamer-arch-dark-arrow)" />
+  <text x="796" y="376" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#8B949E">diff</text>
+
+  <!-- Phase 2B -->
+  <rect x="822" y="314" width="334" height="144" rx="8" fill="#0D1117" stroke="#1F5E59" stroke-width="1.6" />
+  <rect x="838" y="327" width="188" height="20" rx="4" fill="#0F2928" />
+  <text x="932" y="341" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#2DD4BF">PHASE 2B · --network=none</text>
+  <text x="838" y="368" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#E6EDF3">Offline Test Container</text>
+  <text x="838" y="390" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#2DD4BF">• Zero egress (--network=none)</text>
+  <text x="838" y="410" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#8B949E">• /opt/upstreamer-deps mounted :ro</text>
+  <text x="838" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#8B949E">• Reproducible lint &amp; test suite pass</text>
+</svg>
