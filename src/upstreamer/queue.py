@@ -567,6 +567,7 @@ class CronRunner:
             repo,
             progress_dir=self._progress.checkout_dir,
         )
+        default_branch = self._detect_default_branch(workdir)
         branch = validate_branch_name(f"upstreamer/{task_id}")
         self._repo_git(workdir, ["checkout", "-B", branch])
 
@@ -695,11 +696,13 @@ class CronRunner:
             return "dry-run-ok", used
 
         try:
-            fork_slug = self._github.ensure_fork(repo, self._cfg.identity.github_user)
+            self._github.fork_repo(repo)
+            fork_slug = f"{self._cfg.identity.github_user}/{repo.split('/', 1)[1]}"
             self._push_fork_branch(workdir, fork_slug, branch)
-            pr_url = self._github.create_pr(
+            pr_url = self._github.open_pr(
                 repo,
                 head=f"{self._cfg.identity.github_user}:{branch}",
+                base=default_branch,
                 title=str(task["title"])[:200],
                 body=pr_body,
             )
@@ -825,7 +828,7 @@ class CronRunner:
         fork_slug = f"{self._cfg.identity.github_user}/{repo.split('/', 1)[1]}"
         try:
             self._push_fork_branch(workdir, fork_slug, branch)
-            self._github.comment_pr(repo, pr_number, reply)
+            self._github.comment_on_pr(repo, pr_number, reply)
         except WorkflowRefusedError:
             task["status"] = "dropped"
             events.append(f"Dropped maintain {task_id}: workflow file change refused.")
@@ -896,6 +899,15 @@ class CronRunner:
         if self._target_url_fn is not None:
             return self._target_url_fn(repo)
         return f"https://github.com/{repo}.git"
+
+    def _detect_default_branch(self, workdir: Path) -> str:
+        try:
+            ref = self._repo_git(workdir, ["symbolic-ref", "--short", "HEAD"]).strip()
+            if ref:
+                return validate_branch_name(ref)
+        except Exception:
+            logger.debug("falling back to main as base branch for %s", workdir)
+        return "main"
 
     def _configure_git_identity(self, workdir: Path) -> None:
         self._repo_git(workdir, ["config", "user.name", self._cfg.identity.github_user])

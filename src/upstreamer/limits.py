@@ -174,7 +174,10 @@ def record_limit_hit(
 ) -> dict[str, Any]:
     """Update usage.json structure in-place with a quota/rate-limit hit."""
     ref = (now or datetime.now(UTC)).astimezone(UTC)
-    effective_reset = reset_at or (ref + timedelta(minutes=DEFAULT_FALLBACK_MINUTES))
+    if reset_at is not None and reset_at.astimezone(UTC) > ref:
+        effective_reset = reset_at.astimezone(UTC)
+    else:
+        effective_reset = ref + timedelta(minutes=DEFAULT_FALLBACK_MINUTES)
     agents = usage_data.setdefault("agents", {})
     entry = agents.setdefault(
         agent_name,
