@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -249,6 +250,14 @@ def validate_state_data(rel_path: str, data: Any) -> None:
     elif rel_path == "state/lock.json" and data:
         validate_slug_part(data["run_id"], "lock.run_id")
         validate_slug_part(data["runner_id"], "lock.runner_id")
+        for ts_field in ("started", "expires"):
+            raw_ts = str(data[ts_field]).replace("Z", "+00:00")
+            try:
+                datetime.fromisoformat(raw_ts)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"state/lock.json invalid ISO timestamp in {ts_field}: {data[ts_field]!r}"
+                ) from exc
 
 
 def validate_progress_repo(repo_dir: Path) -> list[str]:
@@ -295,6 +304,21 @@ def validate_progress_repo(repo_dir: Path) -> list[str]:
 FORBIDDEN_SCRATCH_ROOTS = frozenset(
     {Path("/"), Path("/tmp"), Path("/var/tmp")}  # noqa: S108
 )
+FORBIDDEN_SCRATCH_PREFIXES = (
+    Path("/tmp").resolve(),  # noqa: S108
+    Path("/var/tmp").resolve(),  # noqa: S108
+)
+
+
+def is_forbidden_scratch_path(path: Path) -> bool:
+    """Return True if path is /, /tmp, /var/tmp, or inside /tmp or /var/tmp."""
+    resolved = path.resolve()
+    if resolved == Path("/"):
+        return True
+    return any(
+        resolved == pref or resolved.is_relative_to(pref)
+        for pref in FORBIDDEN_SCRATCH_PREFIXES
+    )
 
 
 def validate_scratch_subdir(
@@ -306,8 +330,8 @@ def validate_scratch_subdir(
     """Resolve and validate <scratch_root>/<slug> for container /work mounting."""
     validate_slug_part(slug, "scratch slug")
     root = scratch_root.resolve()
-    if root in FORBIDDEN_SCRATCH_ROOTS:
-        raise ValidationError(f"scratch root cannot be system root or temp dir: {root}")
+    if is_forbidden_scratch_path(root):
+        raise ValidationError(f"scratch root cannot be system root or under temp dir: {root}")
     target = (root / slug).resolve()
     try:
         target.relative_to(root)

@@ -187,12 +187,24 @@ def _make_fake_podman_runner(
         assert "/tmp:size=512m,nosuid,nodev" in cmd
         assert "--userns=keep-id" in cmd
 
-        # Extract mounted /work path.
+        # Extract mounted /work path and read-only status.
         work_dir: Path | None = None
+        work_ro = False
+        has_git_ro = False
         for idx, arg in enumerate(cmd):
-            if arg == "-v" and idx + 1 < len(cmd) and cmd[idx + 1].endswith(":/work:rw"):
-                work_dir = Path(cmd[idx + 1].split(":/work:rw", 1)[0])
+            if arg == "-v" and idx + 1 < len(cmd):
+                spec = cmd[idx + 1]
+                if spec.endswith(":/work:rw"):
+                    work_dir = Path(spec.split(":/work:rw", 1)[0])
+                    work_ro = False
+                elif spec.endswith(":/work:ro"):
+                    work_dir = Path(spec.split(":/work:ro", 1)[0])
+                    work_ro = True
+                elif spec.endswith(":/work/.git:ro"):
+                    has_git_ro = True
         assert work_dir is not None
+        if not work_ro:
+            assert has_git_ro
 
         if "pytest" in cmd:
             assert "--network=none" in cmd
@@ -215,11 +227,13 @@ def _make_fake_podman_runner(
                 )
             prompt = kwargs.get("input") or ""
             if "evaluating an open-source contribution task" in prompt:
+                assert work_ro is True
                 return SimpleNamespace(
                     returncode=0,
                     stdout="Fix off-by-sign bug in add().\nConfidence: 9/10\n",
                     stderr="",
                 )
+            assert work_ro is False
             # Implementation step: fix app.py
             (work_dir / "app.py").write_text(
                 "def add(a, b):\n    return a + b\n", encoding="utf-8"
@@ -551,19 +565,68 @@ def test_integration_maintain_flow_updates_branch_and_comments(tmp_path: Path) -
     ]
     progress_remote = _init_bare_progress_remote(tmp_path, queue_items=queue_items)
     upstream_remote, fork_remote = _init_bare_target_and_fork(tmp_path)
+
+    # Seed existing PR branch on the fork with an initial commit so maintain builds on top of it.
+    pr_seed = tmp_path / "fork-pr-seed"
+    subprocess.run(
+        ["git", "clone", str(fork_remote), str(pr_seed)],
+        check=True,
+        capture_output=True,
+    )
+    _git(pr_seed, "config", "user.name", "example-user")
+    _git(pr_seed, "config", "user.email", "12345+example-user@users.noreply.github.com")
+    _git(pr_seed, "checkout", "-b", "upstreamer/maintain-acme-demo-pr42")
+    (pr_seed / "pr_marker.txt").write_text("existing-pr-commit\n", encoding="utf-8")
+    _git(pr_seed, "add", "pr_marker.txt")
+    _git(pr_seed, "commit", "-m", "feat: initial PR commit")
+    _git(pr_seed, "push", "origin", "HEAD:refs/heads/upstreamer/maintain-acme-demo-pr42")
+
     cfg = load_config(_build_control_config(tmp_path, progress_remote=progress_remote))
     scanner = Scanner.from_config(cfg)
 
     comments: list[str] = []
+    seen_prompts: list[str] = []
 
     def fake_gh(cmd, **kwargs):
         if "pr" in cmd and "comment" in cmd:
             comments.append(kwargs.get("input", ""))
             return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "pr" in cmd and "view" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "title": "Fix add()",
+                        "reviewDecision": "CHANGES_REQUESTED",
+                        "headRefName": "upstreamer/maintain-acme-demo-pr42",
+                        "reviews": [
+                            {"state": "CHANGES_REQUESTED", "body": "Please fix subtraction bug."}
+                        ],
+                        "comments": [],
+                        "statusCheckRollup": [{"name": "pytest", "conclusion": "FAILURE"}],
+                    }
+                ),
+                stderr="",
+            )
+        if "pulls/42/comments" in " ".join(cmd):
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    [{"path": "app.py", "line": 2, "body": "Should use + instead of -."}]
+                ),
+                stderr="",
+            )
         return SimpleNamespace(returncode=0, stdout="{}", stderr="")
 
+    base_podman = _make_fake_podman_runner()
+
+    def recording_podman(cmd, **kwargs):
+        if "fake-agent" in cmd and kwargs.get("input"):
+            seen_prompts.append(kwargs["input"])
+        return base_podman(cmd, **kwargs)
+
     gh = GitHubClient(scanner=scanner, runner=fake_gh)
-    sandbox = SandboxRunner(cfg.sandbox, runner=_make_fake_podman_runner())
+    sandbox = SandboxRunner(cfg.sandbox, runner=recording_podman)
     progress = ProgressRepo(
         cfg, checkout_dir=tmp_path / "progress-checkout", scanner=scanner, github=gh
     )
@@ -584,3 +647,10 @@ def test_integration_maintain_flow_updates_branch_and_comments(tmp_path: Path) -
     assert outcome.followups_done == 1
     assert len(comments) == 1
     assert "upstreamer/maintain-acme-demo-pr42" in _git(fork_remote, "branch")
+    # Existing PR file must be preserved (maintain cloned the fork branch, not upstream main).
+    tree_files = _git(
+        fork_remote, "ls-tree", "--name-only", "upstreamer/maintain-acme-demo-pr42"
+    ).splitlines()
+    assert "pr_marker.txt" in tree_files
+    # Fenced PR review feedback and inline comment must have reached the agent prompt.
+    assert any("Please fix subtraction bug." in p and "app.py:2" in p for p in seen_prompts)

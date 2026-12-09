@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -22,8 +23,10 @@ from upstreamer.readme import (
     update_readme_text,
 )
 from upstreamer.sandbox import SandboxError, SandboxRunner, check_preflight
-from upstreamer.scan import Scanner
+from upstreamer.scan import Scanner, scrub_summary
 from upstreamer.validate import ValidationError, validate_progress_repo
+
+PROGRESS_TOKEN_ENV_VAR = "UPSTREAMER_PROGRESS_TOKEN"  # noqa: S105
 
 
 def _default_progress_dir(cfg: ControlConfig) -> Path:
@@ -63,8 +66,13 @@ def cmd_doctor(
         else:
             checks.append(f"agent {agent.name}: image digest + config_dir ok")
 
-    # 3. Direct-mode SSH deploy key check (progress repo pushes never use GH_TOKEN/GITHUB_TOKEN)
+    # 3. Direct-mode SSH deploy key + SSH URL check (progress repo never uses GH_TOKEN/GITHUB_TOKEN)
     if cfg.write_back == "direct":
+        progress_url = cfg.effective_progress_url()
+        if progress_url.startswith(("http://", "https://")):
+            errors.append(
+                "direct write_back requires an SSH progress_repo_url (not http/https)"
+            )
         if cfg.ssh_key_file is not None:
             if cfg.ssh_key_file.is_file():
                 checks.append("direct write_back: SSH deploy key file present")
@@ -77,18 +85,33 @@ def cmd_doctor(
 
     # 4. Token scope check via gh api -i user
     scanner = _build_scanner(cfg)
-    gh = github or GitHubClient(scanner=scanner)
-    try:
-        report = gh.check_token_scopes(write_back=cfg.write_back)
-        if report.ok:
-            scopes_desc = ", ".join(report.scopes) if report.scopes else "fine-grained/app"
-            checks.append(f"github token: ok (scopes={scopes_desc})")
-        for w in report.warnings:
-            warnings.append(f"github token: {w}")
-        for e in report.errors:
-            errors.append(f"github token: {e}")
-    except GitHubError as exc:
-        errors.append(f"github token check failed: {exc}")
+    if cfg.write_back == "pr" and github is None and os.environ.get(PROGRESS_TOKEN_ENV_VAR):
+        token_checks: list[tuple[str, GitHubClient, str]] = [
+            ("github oss token", GitHubClient(scanner=scanner), "direct"),
+            (
+                f"progress token ({PROGRESS_TOKEN_ENV_VAR})",
+                GitHubClient(scanner=scanner, token_env_var=PROGRESS_TOKEN_ENV_VAR),
+                "pr",
+            ),
+        ]
+    else:
+        token_checks = [("github token", github or GitHubClient(scanner=scanner), cfg.write_back)]
+
+    for label, client, mode_for_check in token_checks:
+        try:
+            report = client.check_token_scopes(
+                write_back=mode_for_check,
+                progress_repo=cfg.progress_repo,
+            )
+            if report.ok:
+                scopes_desc = ", ".join(report.scopes) if report.scopes else "fine-grained/app"
+                checks.append(f"{label}: ok (scopes={scopes_desc})")
+            for w in report.warnings:
+                warnings.append(f"{label}: {w}")
+            for e in report.errors:
+                errors.append(f"{label}: {e}")
+        except GitHubError as exc:
+            errors.append(f"{label} check failed: {exc}")
 
     # 5. Pre-flight check readout
     try:
@@ -227,19 +250,46 @@ def cmd_run(
     progress_dir: Path,
     mode: str,
     dry_run: bool,
+    github: GitHubClient | None = None,
+    progress_github: GitHubClient | None = None,
+    sandbox: SandboxRunner | None = None,
 ) -> int:
     if mode != "cron":
         print("Night mode is not enabled in v0.1.0; use --mode cron.", file=sys.stderr)
         return 2
     scanner = _build_scanner(cfg)
-    github = GitHubClient(scanner=scanner)
-    sandbox = SandboxRunner(cfg.sandbox)
-    progress = ProgressRepo(cfg, checkout_dir=progress_dir, scanner=scanner, github=github)
+    gh_oss = github or GitHubClient(scanner=scanner)
+    if cfg.write_back == "pr":
+        if progress_github is not None:
+            gh_prog = progress_github
+            checks = [(gh_oss, "direct"), (gh_prog, "pr")]
+        elif os.environ.get(PROGRESS_TOKEN_ENV_VAR):
+            gh_prog = GitHubClient(scanner=scanner, token_env_var=PROGRESS_TOKEN_ENV_VAR)
+            checks = [(gh_oss, "direct"), (gh_prog, "pr")]
+        else:
+            gh_prog = gh_oss
+            checks = [(gh_oss, "pr")]
+    else:
+        gh_prog = gh_oss
+        checks = [(gh_oss, "direct")]
+
+    for client, check_mode in checks:
+        report = client.check_token_scopes(
+            write_back=check_mode,
+            progress_repo=cfg.progress_repo,
+        )
+        if not report.ok:
+            for err in report.errors:
+                print(f"FAIL token scope ({check_mode}): {err}", file=sys.stderr)
+            return 1
+
+    sb = sandbox or SandboxRunner(cfg.sandbox)
+    progress = ProgressRepo(cfg, checkout_dir=progress_dir, scanner=scanner, github=gh_prog)
     runner = CronRunner(
         cfg,
         progress=progress,
-        github=github,
-        sandbox=sandbox,
+        github=gh_oss,
+        sandbox=sb,
         scanner=scanner,
     )
     outcome = runner.run(dry_run=dry_run)
@@ -292,7 +342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         cfg = load_config(args.config)
     except (OSError, ValidationError) as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
+        print(f"Configuration error: {scrub_summary(str(exc), max_chars=400)}", file=sys.stderr)
         return 2
 
     progress_dir = args.progress_dir or _default_progress_dir(cfg)
@@ -308,7 +358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "run":
             return cmd_run(cfg, progress_dir=progress_dir, mode=args.mode, dry_run=args.dry_run)
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {scrub_summary(str(exc), max_chars=400)}", file=sys.stderr)
         return 1
     return 0
 

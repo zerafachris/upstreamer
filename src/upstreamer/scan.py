@@ -10,6 +10,7 @@ Gates every outbound artifact before it leaves the runner:
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import subprocess
 from collections.abc import Iterable
@@ -35,7 +36,11 @@ BUILTIN_ALLOWED_EMAILS = frozenset({"git@github.com"})
 
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9:])(?:(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+|::1)(?![A-Za-z0-9:])",
+    r"(?<![A-Za-z0-9:])"
+    r"(?:(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+|"
+    + ":"
+    + r":1|(?:0{1,4}:){7}0{0,3}1)"
+    r"(?![A-Za-z0-9:])",
     re.IGNORECASE,
 )
 INTERNAL_DOMAIN_RE = re.compile(
@@ -77,8 +82,10 @@ class ScanBlockedError(RuntimeError):
 
 
 def load_deny_list(path: Path | None) -> tuple[str, ...]:
-    if path is None or not path.exists():
+    if path is None:
         return ()
+    if not path.is_file():
+        raise FileNotFoundError(f"configured deny_list_file not found: {path}")
     terms: list[str] = []
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
@@ -197,9 +204,7 @@ class Scanner:
             if not path.is_file():
                 continue
             raw = path.read_bytes()
-            if b"\x00" in raw:
-                continue
-            text = raw.decode("utf-8", errors="replace")
+            text = _decode_scannable(raw)
             all_hits.extend(self.scan_text(text, artifact=path.name))
         if all_hits:
             raise ScanBlockedError(all_hits)
@@ -211,26 +216,26 @@ class Scanner:
         commit_message: str,
         author_email: str,
     ) -> None:
-        """Scan staged diff, staged file list, commit message, and author email before commit."""
+        """Scan staged diff, staged index blobs, commit message, and author email before commit."""
         all_hits: list[ScanFinding] = []
         all_hits.extend(self.scan_text(author_email, artifact="commit-author"))
         all_hits.extend(self.scan_text(commit_message, artifact="commit-message"))
 
-        diff = _git_stdout(repo_dir, ["diff", "--cached", "--no-color"])
+        diff = _git_stdout(
+            repo_dir, ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"]
+        )
         all_hits.extend(self.scan_text(diff, artifact="staged-diff"))
 
-        names_raw = _git_stdout(repo_dir, ["diff", "--cached", "--name-only"])
+        names_raw = _git_stdout(
+            repo_dir,
+            ["diff", "--cached", "--name-only", "--no-ext-diff", "--diff-filter=ACMR"],
+        )
         for rel in names_raw.splitlines():
             rel = rel.strip()
             if not rel:
                 continue
-            full = repo_dir / rel
-            if full.is_file():
-                raw = full.read_bytes()
-                if b"\x00" not in raw:
-                    all_hits.extend(
-                        self.scan_text(raw.decode("utf-8", errors="replace"), artifact=rel)
-                    )
+            blob = _git_bytes(repo_dir, ["show", f":{rel}"])
+            all_hits.extend(self.scan_text(_decode_scannable(blob), artifact=rel))
         if all_hits:
             raise ScanBlockedError(all_hits)
 
@@ -244,19 +249,73 @@ class Scanner:
             ["show", "--no-patch", "--format=%an%n%ae%n%cn%n%ce%n%B", ref, "--"],
         )
         all_hits.extend(self.scan_text(meta, artifact=f"commit-meta:{ref}"))
-        patch = _git_stdout(repo_dir, ["show", "--format=", "--no-color", ref, "--"])
+        patch = _git_stdout(
+            repo_dir,
+            ["show", "--format=", "--no-color", "--no-ext-diff", "--no-textconv", ref, "--"],
+        )
         all_hits.extend(self.scan_text(patch, artifact=f"commit-diff:{ref}"))
         if all_hits:
             raise ScanBlockedError(all_hits)
 
 
+def _decode_scannable(raw: bytes) -> str:
+    """Decode bytes for leak scanning, replacing NUL bytes so binary padding cannot hide leaks."""
+    if b"\x00" in raw:
+        raw = raw.replace(b"\x00", b" ")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _hardened_git_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in ("PATH", "LANG", "LC_ALL", "TMPDIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _hardened_git_cmd(repo_dir: Path, args: list[str]) -> list[str]:
+    return [
+        "git",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "commit.gpgSign=false",
+        "-c",
+        "protocol.ext.allow=never",
+        "-C",
+        str(repo_dir),
+        *args,
+    ]
+
+
 def _git_stdout(repo_dir: Path, args: list[str]) -> str:
     proc = subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo_dir), *args],
+        _hardened_git_cmd(repo_dir, args),
         capture_output=True,
         text=True,
         check=True,
         timeout=60,
+        env=_hardened_git_env(),
+    )
+    return proc.stdout
+
+
+def _git_bytes(repo_dir: Path, args: list[str]) -> bytes:
+    proc = subprocess.run(
+        _hardened_git_cmd(repo_dir, args),
+        capture_output=True,
+        check=True,
+        timeout=60,
+        env=_hardened_git_env(),
     )
     return proc.stdout
 

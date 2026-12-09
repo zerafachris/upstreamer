@@ -50,6 +50,8 @@ class AgentAdapter(ABC):
         prompt: str,
         workdir: Path,
         timeout: int | None = None,
+        *,
+        read_only_work: bool = False,
     ) -> AgentResult:
         exec_result, stripped = self.sandbox.run_agent(
             self.config,
@@ -57,6 +59,7 @@ class AgentAdapter(ABC):
             prompt,
             extra_args=self.extra_args(),
             timeout=timeout,
+            read_only_work=read_only_work,
         )
         return self._classify_result(exec_result, stripped)
 
@@ -71,6 +74,14 @@ class AgentAdapter(ABC):
                 stripped_paths=tuple(stripped),
             )
 
+        if res.returncode == 0:
+            return AgentResult(
+                status=AgentStatus.OK,
+                output=res.stdout,
+                exit_code=0,
+                stripped_paths=tuple(stripped),
+            )
+
         limit_hit = detect_limit(combined)
         if limit_hit is not None:
             return AgentResult(
@@ -82,18 +93,10 @@ class AgentAdapter(ABC):
                 stripped_paths=tuple(stripped),
             )
 
-        if res.returncode != 0:
-            return AgentResult(
-                status=AgentStatus.ERROR,
-                output=combined,
-                exit_code=res.returncode,
-                error=f"agent exited with status {res.returncode}",
-                stripped_paths=tuple(stripped),
-            )
-
         return AgentResult(
-            status=AgentStatus.OK,
-            output=res.stdout,
-            exit_code=0,
+            status=AgentStatus.ERROR,
+            output=combined,
+            exit_code=res.returncode,
+            error=f"agent exited with status {res.returncode}",
             stripped_paths=tuple(stripped),
         )

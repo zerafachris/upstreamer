@@ -16,7 +16,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
-from upstreamer.scan import Scanner
+from upstreamer.scan import Scanner, scrub_summary
 from upstreamer.validate import (
     ValidationError,
     is_allowed_progress_path,
@@ -76,11 +76,13 @@ class GitHubClient:
         gh_bin: str = "gh",
         timeout: int = 60,
         runner: Any | None = None,
+        token_env_var: str | None = None,
     ) -> None:
         self._scanner = scanner
         self._gh_bin = gh_bin
         self._timeout = timeout
         self._runner = runner or subprocess.run
+        self._token_env_var = token_env_var
 
     def _run_gh(self, args: list[str], *, stdin_text: str | None = None) -> str:
         cmd = [self._gh_bin, *args]
@@ -103,18 +105,30 @@ class GitHubClient:
             err = (proc.stderr or "").strip()
             if is_workflow_refusal(err):
                 raise WorkflowRefusedError("push touches .github/workflows/ (refused by token)")
-            # Never echo full stderr if it might contain tokens.
-            safe_err = err[:300]
+            safe_err = scrub_summary(err, max_chars=300)
             raise GitHubError(f"gh failed (exit {proc.returncode}): {safe_err}")
         return proc.stdout
 
     def _gh_env(self) -> dict[str, str]:
         env = dict(os.environ)
         env.setdefault("GH_PROMPT_DISABLED", "1")
+        if self._token_env_var is not None:
+            token = os.environ.get(self._token_env_var, "").strip()
+            if not token:
+                raise GitHubError(
+                    f"required token environment variable {self._token_env_var} is not set"
+                )
+            env["GH_TOKEN"] = token
+            env.pop("GITHUB_TOKEN", None)
         return env
 
-    def check_token_scopes(self, *, write_back: str) -> TokenScopeReport:
-        """Inspect OAuth scopes via response headers of `gh api -i user`."""
+    def check_token_scopes(
+        self,
+        *,
+        write_back: str,
+        progress_repo: str | None = None,
+    ) -> TokenScopeReport:
+        """Inspect OAuth scopes via `gh api -i user` and probe push access when fine-grained."""
         raw = self._run_gh(["api", "-i", "user"])
         header_block = raw.split("\r\n\r\n", 1)[0].split("\n\n", 1)[0]
         scopes: list[str] = []
@@ -137,7 +151,13 @@ class GitHubClient:
             if not scopes:
                 warnings.append(
                     "fine-grained or app token detected (no X-OAuth-Scopes header); "
-                    "verify public_repo-only permissions manually"
+                    "probing repository permissions"
+                )
+                self._probe_fine_grained_permissions(
+                    write_back=write_back,
+                    progress_repo=progress_repo,
+                    errors=errors,
+                    warnings=warnings,
                 )
             elif scope_set != {"public_repo"}:
                 extra = sorted(scope_set - {"public_repo"})
@@ -152,6 +172,13 @@ class GitHubClient:
                 errors.append(
                     "pr write_back mode requires a token scoped exclusively to the progress repo"
                 )
+            elif not scopes:
+                self._probe_fine_grained_permissions(
+                    write_back=write_back,
+                    progress_repo=progress_repo,
+                    errors=errors,
+                    warnings=warnings,
+                )
 
         return TokenScopeReport(
             scopes=tuple(sorted(scope_set)),
@@ -160,63 +187,118 @@ class GitHubClient:
             errors=tuple(errors),
         )
 
+    def _probe_fine_grained_permissions(
+        self,
+        *,
+        write_back: str,
+        progress_repo: str | None,
+        errors: list[str],
+        warnings: list[str],
+    ) -> None:
+        """Probe repo push permissions when X-OAuth-Scopes header is absent (fine-grained/app)."""
+        try:
+            raw = self._run_gh(["api", "user/repos?affiliation=owner&per_page=100"])
+            repos = json.loads(raw) if raw.strip() else []
+        except (GitHubError, json.JSONDecodeError):
+            warnings.append("could not probe fine-grained token repo permissions")
+            return
+        if not isinstance(repos, list):
+            return
+
+        expected_progress = progress_repo.lower() if progress_repo else None
+        for entry in repos:
+            if not isinstance(entry, dict):
+                continue
+            perms = entry.get("permissions") or {}
+            if not isinstance(perms, dict) or not perms.get("push"):
+                continue
+            full_name = str(entry.get("full_name") or "")
+            is_private = bool(entry.get("private"))
+            if write_back == "direct" and is_private:
+                errors.append(
+                    "fine-grained token has push access to a private repository; "
+                    "direct mode requires public-only scope"
+                )
+                return
+            if write_back == "pr" and expected_progress and full_name.lower() != expected_progress:
+                errors.append(
+                    f"pr write_back token has push access outside {progress_repo} ({full_name})"
+                )
+                return
+
     def fetch_authored_prs(
         self,
         github_user: str,
         *,
         exclude_orgs: tuple[str, ...] = (),
+        max_pages: int = 10,
     ) -> list[dict[str, Any]]:
         user = validate_slug_part(github_user, "github_user")
         excluded = {validate_slug_part(o, "exclude_org").lower() for o in exclude_orgs}
         query_parts = [f"author:{user}", "type:pr", f"-user:{user}"]
         for org in sorted(excluded):
             query_parts.append(f"-org:{org}")
-        raw = self._run_gh(
-            [
-                "api",
-                "-X",
-                "GET",
-                "search/issues",
-                "-f",
-                f"q={' '.join(query_parts)}",
-                "-f",
-                "per_page=100",
-            ]
-        )
-        payload = json.loads(raw) if raw.strip() else {}
-        items = payload.get("items", []) if isinstance(payload, dict) else []
+        query = " ".join(query_parts)
+
         results: list[dict[str, Any]] = []
-        for item in items:
-            url = item.get("html_url", "")
-            m = re.search(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)$", url)
-            if not m:
-                continue
-            try:
-                owner, name = validate_repo_slug(f"{m.group(1)}/{m.group(2)}")
-            except ValidationError:
-                continue
-            if owner.lower() in excluded or owner.lower() == user.lower():
-                continue
-            pr_meta = item.get("pull_request") or {}
-            merged_at = pr_meta.get("merged_at")
-            closed_at = item.get("closed_at")
-            state = (
-                "MERGED"
-                if merged_at
-                else ("OPEN" if item.get("state") == "open" else "CLOSED")
+        seen_keys: set[tuple[str, int]] = set()
+        for page in range(1, max_pages + 1):
+            raw = self._run_gh(
+                [
+                    "api",
+                    "-X",
+                    "GET",
+                    "search/issues",
+                    "-f",
+                    f"q={query}",
+                    "-f",
+                    "per_page=100",
+                    "-f",
+                    f"page={page}",
+                ]
             )
-            results.append(
-                {
-                    "repo": f"{owner}/{name}",
-                    "number": int(m.group(3)),
-                    "title": str(item.get("title") or "")[:500],
-                    "state": state,
-                    "opened": str(item.get("created_at") or "")[:10],
-                    "merged": str(merged_at)[:10] if merged_at else None,
-                    "closed": str(closed_at)[:10] if (closed_at and not merged_at) else None,
-                    "updated_at": str(item.get("updated_at") or "")[:40] or None,
-                }
-            )
+            payload = json.loads(raw) if raw.strip() else {}
+            items = payload.get("items", []) if isinstance(payload, dict) else []
+            if not isinstance(items, list) or not items:
+                break
+            for item in items:
+                url = item.get("html_url", "")
+                m = re.search(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)$", url)
+                if not m:
+                    continue
+                try:
+                    owner, name = validate_repo_slug(f"{m.group(1)}/{m.group(2)}")
+                except ValidationError:
+                    continue
+                if owner.lower() in excluded or owner.lower() == user.lower():
+                    continue
+                pr_num = int(m.group(3))
+                slug = f"{owner}/{name}"
+                if (slug, pr_num) in seen_keys:
+                    continue
+                seen_keys.add((slug, pr_num))
+                pr_meta = item.get("pull_request") or {}
+                merged_at = pr_meta.get("merged_at")
+                closed_at = item.get("closed_at")
+                state = (
+                    "MERGED"
+                    if merged_at
+                    else ("OPEN" if item.get("state") == "open" else "CLOSED")
+                )
+                results.append(
+                    {
+                        "repo": slug,
+                        "number": pr_num,
+                        "title": str(item.get("title") or "")[:500],
+                        "state": state,
+                        "opened": str(item.get("created_at") or "")[:40],
+                        "merged": str(merged_at)[:10] if merged_at else None,
+                        "closed": str(closed_at)[:10] if (closed_at and not merged_at) else None,
+                        "updated_at": str(item.get("updated_at") or "")[:40] or None,
+                    }
+                )
+            if len(items) < 100:
+                break
         return results
 
     def fetch_pr_status(self, repo: str, number: int) -> dict[str, Any]:
@@ -236,16 +318,98 @@ class GitHubClient:
         )
         return json.loads(raw)
 
+    def fetch_pr_feedback(self, repo: str, number: int) -> dict[str, Any]:
+        """Fetch bounded review decisions, comments, inline review comments, and failing checks."""
+        owner, name = validate_repo_slug(repo)
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise ValidationError(f"invalid PR number: {number!r}")
+
+        view_raw = self._run_gh(
+            [
+                "pr",
+                "view",
+                str(number),
+                "--repo",
+                f"{owner}/{name}",
+                "--json",
+                "title,reviewDecision,reviews,comments,statusCheckRollup,headRefName",
+            ]
+        )
+        view = json.loads(view_raw) if view_raw.strip() else {}
+        if not isinstance(view, dict):
+            view = {}
+
+        reviews: list[str] = []
+        for rev in (view.get("reviews") or [])[-10:]:
+            if not isinstance(rev, dict):
+                continue
+            state = str(rev.get("state") or "").upper()
+            body = str(rev.get("body") or "").strip()[:1000]
+            if body or state in {"CHANGES_REQUESTED", "COMMENTED"}:
+                reviews.append(f"[{state}] {body}" if body else f"[{state}]")
+
+        comments: list[str] = []
+        for com in (view.get("comments") or [])[-10:]:
+            if not isinstance(com, dict):
+                continue
+            body = str(com.get("body") or "").strip()[:1000]
+            if body:
+                comments.append(body)
+
+        failing_checks: list[str] = []
+        for chk in view.get("statusCheckRollup") or []:
+            if not isinstance(chk, dict):
+                continue
+            concl = str(chk.get("conclusion") or chk.get("state") or "").upper()
+            if concl in {"FAILURE", "TIMED_OUT", "ERROR", "ACTION_REQUIRED"}:
+                cname = str(chk.get("name") or chk.get("context") or "check")[:120]
+                failing_checks.append(f"{cname}: {concl}")
+
+        inline_comments: list[str] = []
+        try:
+            inline_raw = self._run_gh(
+                ["api", f"repos/{owner}/{name}/pulls/{number}/comments?per_page=30"]
+            )
+            inline_items = json.loads(inline_raw) if inline_raw.strip() else []
+            if isinstance(inline_items, list):
+                for ic in inline_items[-15:]:
+                    if not isinstance(ic, dict):
+                        continue
+                    path = str(ic.get("path") or "")[:200]
+                    line = ic.get("line") or ic.get("original_line") or ""
+                    body = str(ic.get("body") or "").strip()[:800]
+                    if body:
+                        loc = f"{path}:{line}" if line else path
+                        inline_comments.append(f"{loc}: {body}")
+        except (GitHubError, json.JSONDecodeError):
+            pass
+
+        return {
+            "title": str(view.get("title") or "")[:500],
+            "head_ref": str(view.get("headRefName") or "")[:200] or None,
+            "review_decision": str(view.get("reviewDecision") or "NONE").upper(),
+            "reviews": reviews,
+            "comments": comments,
+            "inline_comments": inline_comments,
+            "failing_checks": failing_checks,
+        }
+
     def fetch_repo_policy_files(self, repo: str) -> dict[str, str]:
         """Fetch common contributing / AI-policy files from a target repo via GitHub API."""
         owner, name = validate_repo_slug(repo)
         candidates = (
             "CONTRIBUTING.md",
+            "contributing.md",
             ".github/CONTRIBUTING.md",
+            "docs/CONTRIBUTING.md",
             "AI_POLICY.md",
+            ".github/AI_POLICY.md",
             "AGENTS.md",
             "CLAUDE.md",
+            "POLICY.md",
+            "README.md",
             ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/pull_request_template.md",
         )
         found: dict[str, str] = {}
         for rel in candidates:
@@ -373,13 +537,29 @@ class GitHubClient:
         pr_number = int(m.group(1))
 
         files_raw = self._run_gh(
-            ["api", f"repos/{owner}/{name}/pulls/{pr_number}/files", "--paginate"]
+            [
+                "api",
+                f"repos/{owner}/{name}/pulls/{pr_number}/files",
+                "--paginate",
+                "--jq",
+                ".[].filename",
+            ]
         )
-        files = json.loads(files_raw) if files_raw.strip() else []
-        if not files:
+        stripped = files_raw.strip()
+        filenames: list[str] = []
+        if stripped.startswith("["):
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                filenames = [
+                    str(entry.get("filename") or "")
+                    for entry in parsed
+                    if isinstance(entry, dict)
+                ]
+        elif stripped:
+            filenames = [line.strip() for line in stripped.splitlines() if line.strip()]
+        if not filenames:
             raise ValidationError("progress PR has no changed files")
-        for entry in files:
-            rel = str(entry.get("filename") or "")
+        for rel in filenames:
             if not is_allowed_progress_path(rel):
                 raise ValidationError(
                     f"progress PR touches disallowed path {rel!r}; refusing to merge"

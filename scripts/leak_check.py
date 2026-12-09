@@ -27,6 +27,7 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("private-key-header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("bearer-secret", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{24,}\b")),
 ]
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -35,7 +36,11 @@ BUILTIN_ALLOWED_EMAILS = frozenset({"git@github.com"})
 
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9:])(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+(?![A-Za-z0-9:])",
+    r"(?<![A-Za-z0-9:])"
+    r"(?:(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+|"
+    + ":"
+    + r":1|(?:0{1,4}:){7}0{0,3}1)"
+    r"(?![A-Za-z0-9:])",
     re.IGNORECASE,
 )
 INTERNAL_DOMAIN_RE = re.compile(
@@ -55,13 +60,16 @@ RFC1918_NETS = (
 LOOPBACK_V4 = ipaddress.IPv4Network((0x7F000000, 8))
 ULA_V6 = ipaddress.IPv6Network((0xFC00 << 112, 7))
 LINK_LOCAL_V6 = ipaddress.IPv6Network((0xFE80 << 112, 10))
+LOOPBACK_V6 = ipaddress.IPv6Address(1)
 
 SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "dist", "build"}
 
 
 def load_deny_list(path: Path | None) -> list[str]:
-    if path is None or not path.exists():
+    if path is None:
         return []
+    if not path.is_file():
+        raise FileNotFoundError(f"configured deny list file not found: {path}")
     terms: list[str] = []
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
@@ -90,6 +98,8 @@ def _is_forbidden_ipv6(token: str) -> str | None:
         addr = ipaddress.IPv6Address(token)
     except ValueError:
         return None
+    if addr == LOOPBACK_V6:
+        return "ipv6-loopback"
     if addr in ULA_V6:
         return "ipv6-ula"
     if addr in LINK_LOCAL_V6:

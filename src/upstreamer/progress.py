@@ -13,7 +13,7 @@ from typing import Any
 
 from upstreamer.config import ControlConfig
 from upstreamer.github import GitHubClient
-from upstreamer.scan import Scanner
+from upstreamer.scan import ScanBlockedError, Scanner, scrub_summary
 from upstreamer.validate import (
     ValidationError,
     is_allowed_progress_path,
@@ -90,9 +90,12 @@ class ProgressRepo:
         self.checkout_dir = checkout_dir
         self._scanner = scanner
         self._github = github
+        self._pr_seq = 0
 
     def _git_env(self) -> dict[str, str]:
         env = dict(os.environ)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
         env["GIT_TERMINAL_PROMPT"] = "0"
         if self._cfg.write_back == "direct":
             # In direct mode, progress repo uses SSH deploy key only, never GitHub API tokens.
@@ -101,13 +104,28 @@ class ProgressRepo:
             if self._cfg.ssh_key_file is not None:
                 key_q = shlex.quote(str(self._cfg.ssh_key_file))
                 env["GIT_SSH_COMMAND"] = (
-                    f"ssh -i {key_q} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+                    f"ssh -i {key_q} -o BatchMode=yes -o IdentitiesOnly=yes "
+                    f"-o StrictHostKeyChecking=accept-new"
                 )
         return env
 
+    @staticmethod
+    def _git_base_flags() -> list[str]:
+        return [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "protocol.ext.allow=never",
+        ]
+
     def _git(self, args: list[str], *, cwd: Path | None = None, check: bool = True) -> str:
         target = cwd or self.checkout_dir
-        cmd = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(target), *args]
+        cmd = [*self._git_base_flags(), "-C", str(target), *args]
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -117,7 +135,8 @@ class ProgressRepo:
             env=self._git_env(),
         )
         if check and proc.returncode != 0:
-            raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()[:300]}")
+            safe_err = scrub_summary(proc.stderr or "", max_chars=300)
+            raise RuntimeError(f"git {' '.join(args)} failed: {safe_err}")
         return proc.stdout
 
     def sync(self) -> None:
@@ -127,9 +146,7 @@ class ProgressRepo:
             self.checkout_dir.parent.mkdir(parents=True, exist_ok=True)
             proc = subprocess.run(
                 [
-                    "git",
-                    "-c",
-                    "core.hooksPath=/dev/null",
+                    *self._git_base_flags(),
                     "clone",
                     "--",
                     url,
@@ -142,11 +159,13 @@ class ProgressRepo:
                 env=self._git_env(),
             )
             if proc.returncode != 0:
-                raise RuntimeError(f"git clone failed: {proc.stderr.strip()[:300]}")
+                safe_err = scrub_summary(proc.stderr or "", max_chars=300)
+                raise RuntimeError(f"git clone failed: {safe_err}")
         else:
             self._git(["fetch", "origin", "main"])
             self._git(["checkout", "main"])
             self._git(["reset", "--hard", "origin/main"])
+            self._git(["clean", "-fd"])
 
         self._git(["config", "user.name", self._cfg.identity.github_user])
         self._git(["config", "user.email", self._cfg.identity.commit_email])
@@ -291,9 +310,11 @@ class ProgressRepo:
         # Hardened PR mode: branch -> commit -> push -> PR -> allowlist -> --match-head-commit
         if self._github is None:
             raise RuntimeError("GitHubClient is required for pr write_back mode")
-        branch = validate_branch_name(f"state/{run_id}")
+        self._pr_seq += 1
+        branch = validate_branch_name(f"state/{run_id}-{self._pr_seq}")
         self._git(["checkout", "-B", branch])
         if not self._commit_allowlisted(message):
+            self._git(["checkout", "main"])
             return False
         head_sha = self._git(["rev-parse", "HEAD"]).strip()
         self._git(["push", "-u", "origin", f"HEAD:refs/heads/{branch}"])
@@ -304,7 +325,9 @@ class ProgressRepo:
             title=message,
             body=f"Automated state update for run `{run_id}`.",
         )
+        self._git(["fetch", "origin", "main"])
         self._git(["checkout", "main"])
+        self._git(["reset", "--hard", "origin/main"])
         return True
 
     def _has_changes(self) -> bool:
@@ -342,16 +365,19 @@ class ProgressRepo:
             commit_message=message,
             author_email=self._cfg.identity.commit_email,
         )
+        prev_head = self._git(["rev-parse", "HEAD"]).strip()
         self._git(["commit", "-m", message])
-        self._scanner.assert_clean_git_commit(self.checkout_dir, ref="HEAD")
+        try:
+            self._scanner.assert_clean_git_commit(self.checkout_dir, ref="HEAD")
+        except ScanBlockedError:
+            self._git(["reset", "--hard", prev_head])
+            raise
         return True
 
     def _try_push_direct(self) -> bool:
         proc = subprocess.run(
             [
-                "git",
-                "-c",
-                "core.hooksPath=/dev/null",
+                *self._git_base_flags(),
                 "-C",
                 str(self.checkout_dir),
                 "push",
@@ -372,7 +398,24 @@ class ProgressRepo:
                 return
             if attempt < MAX_PUSH_RETRIES:
                 self._git(["fetch", "origin", "main"])
-                self._git(["rebase", "origin/main"])
+                proc = subprocess.run(
+                    [
+                        *self._git_base_flags(),
+                        "-C",
+                        str(self.checkout_dir),
+                        "rebase",
+                        "origin/main",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=120,
+                    env=self._git_env(),
+                )
+                if proc.returncode != 0:
+                    self._git(["rebase", "--abort"], check=False)
+                    safe_err = scrub_summary(proc.stderr or "", max_chars=300)
+                    raise RuntimeError(f"git rebase origin/main failed: {safe_err}")
                 self.assert_valid()
                 self._scanner.assert_clean_git_commit(self.checkout_dir, ref="HEAD")
         raise RuntimeError("direct push failed after rebase retries")

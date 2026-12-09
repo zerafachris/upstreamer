@@ -32,12 +32,13 @@ class RunSummary:
 def escape_md(value: object) -> str:
     """Escape third-party text so it cannot inject Markdown links, images, tables, or HTML.
 
-    Escapes `<`, `>`, `[`, `]`, `!`, `|`, backticks, and collapses newlines.
+    Escapes `<`, `>`, `[`, `]`, `!`, `|`, backticks, breaks `://` autolinks, and collapses newlines.
     """
     text = str(value if value is not None else "")
     text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     text = text.replace("&", "&amp;")
     text = text.replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("://", "&#58;//")
     for ch in ("\\", "[", "]", "!", "|", "`"):
         text = text.replace(ch, f"\\{ch}")
     return re.sub(r"\s+", " ", text).strip()
@@ -112,7 +113,8 @@ def render_showcase(
     projects = {p["repo"] for p in valid_prs}
     merge_rate = (len(merged_prs) / total * 100.0) if total else 0.0
 
-    last_status = escape_md(runs[0].outcome) if runs else "no runs yet"
+    raw_status = runs[0].outcome if runs else "no runs yet"
+    last_status = escape_md(raw_status).replace("\\`", "").replace("`", "")
     lines: list[str] = [
         START_MARKER,
         "",

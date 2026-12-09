@@ -24,7 +24,9 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
+import tomllib
+import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,7 +55,23 @@ REPO_AGENT_CONFIG_PATHS: tuple[str, ...] = (
     ".gemini",
     ".windsurf",
     ".aider.conf.yml",
+    "CLAUDE.md",
+    "AGENTS.md",
 )
+
+REPO_AGENT_CONFIG_NAMES: frozenset[str] = frozenset(REPO_AGENT_CONFIG_PATHS)
+REPO_AGENT_CONFIG_RELPATHS: frozenset[str] = frozenset({".github/copilot-instructions.md"})
+
+MAX_REQUIREMENTS_FILE_BYTES = 256 * 1024
+
+_SAFE_PEP508_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+    r"(?:\[[A-Za-z0-9._,-]+\])?"
+    r"(?:\s*\(?\s*(?:===|==|!=|<=|>=|~=|<|>)\s*[A-Za-z0-9.*+_!-]+"
+    r"(?:\s*,\s*(?:===|==|!=|<=|>=|~=|<|>)\s*[A-Za-z0-9.*+_!-]+)*\s*\)?)?"
+    r"(?:\s*;\s*[A-Za-z0-9_.\s'\"=!<>~(),+-]+)?$"
+)
+_UNSAFE_REQ_SUBSTRINGS = ("@", "://", "file:", "git+", "hg+", "svn+", "bzr+", "\\", "$", "`")
 
 NETWORK_BUILD_ERROR_RE = re.compile(
     r"No matching distribution found|Could not find a version that satisfies|"
@@ -152,23 +170,50 @@ def check_preflight(
     return PreflightResult(ok=True, load1=load1, mem_available_mib=mem_mib)
 
 
-def strip_repo_agent_configs(repo_dir: Path) -> list[str]:
-    """Remove repo-local agent/editor config files and directories before starting an agent.
+def _clean_git_env_dict() -> dict[str, str]:
+    """Minimal host env for running git against third-party repos without leaking credentials."""
+    env: dict[str, str] = {}
+    for key in ("PATH", "LANG", "LC_ALL", "TMPDIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
-    Returns the relative paths that were removed.
+
+def strip_repo_agent_configs(repo_dir: Path) -> list[str]:
+    """Recursively remove repo-local agent/editor configs and instruction files before agent runs.
+
+    Skips `.git`. Returns the sorted POSIX relative paths that were removed.
     """
     resolved_root = repo_dir.resolve()
     removed: list[str] = []
-    for rel in REPO_AGENT_CONFIG_PATHS:
-        target = resolved_root / rel
-        if not target.exists() and not target.is_symlink():
-            continue
-        if target.is_symlink() or target.is_file():
-            target.unlink()
-        else:
-            shutil.rmtree(target)
-        removed.append(rel)
-    return removed
+    for cur_dir, dirs, files in os.walk(resolved_root, topdown=True, followlinks=False):
+        cur_path = Path(cur_dir)
+        # Never descend into .git
+        if ".git" in dirs:
+            dirs.remove(".git")
+
+        for dname in list(dirs):
+            target = cur_path / dname
+            rel = target.relative_to(resolved_root).as_posix()
+            if dname in REPO_AGENT_CONFIG_NAMES or rel in REPO_AGENT_CONFIG_RELPATHS:
+                if target.is_symlink():
+                    target.unlink()
+                else:
+                    shutil.rmtree(target)
+                removed.append(rel)
+                dirs.remove(dname)
+
+        for fname in files:
+            target = cur_path / fname
+            rel = target.relative_to(resolved_root).as_posix()
+            if fname in REPO_AGENT_CONFIG_NAMES or rel in REPO_AGENT_CONFIG_RELPATHS:
+                target.unlink()
+                removed.append(rel)
+
+    return sorted(set(removed))
 
 
 def restore_tracked_paths(
@@ -182,6 +227,7 @@ def restore_tracked_paths(
     if not rel_paths:
         return
     run = runner or subprocess.run
+    env = _clean_git_env_dict()
     for rel in rel_paths:
         run(
             [
@@ -190,6 +236,12 @@ def restore_tracked_paths(
                 "core.hooksPath=/dev/null",
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "core.sshCommand=false",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "protocol.ext.allow=never",
                 "-C",
                 str(repo_dir),
                 "checkout",
@@ -201,7 +253,99 @@ def restore_tracked_paths(
             text=True,
             check=False,
             timeout=30,
+            env=env,
         )
+
+
+def parse_safe_pep508_requirements(lines: Iterable[str]) -> list[str]:
+    """Parse strict PEP 508 registry-only requirement specifiers on the host.
+
+    Rejects pip options (`-r`, `--index-url`, `-e`, ...), direct URLs, VCS refs,
+    and local path installs with NeedsNetworkBuildError.
+    """
+    parsed: list[str] = []
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Strip inline comments preceded by whitespace.
+        if " #" in line:
+            line = line.split(" #", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith(("-", ".", "/", "~")):
+            raise NeedsNetworkBuildError(
+                "needs-network-build: unsupported requirement option or local path"
+            )
+        lower = line.lower()
+        if any(tok in lower for tok in _UNSAFE_REQ_SUBSTRINGS):
+            raise NeedsNetworkBuildError(
+                "needs-network-build: non-registry URL or VCS requirement"
+            )
+        if not _SAFE_PEP508_RE.match(line):
+            raise NeedsNetworkBuildError(
+                "needs-network-build: requirement failed strict PEP 508 validation"
+            )
+        parsed.append(line)
+    return parsed
+
+
+def _pip_install_args(reqs: list[str]) -> list[str]:
+    return [
+        "python3",
+        "-m",
+        "pip",
+        "install",
+        "--only-binary=:all:",
+        "--no-build-isolation",
+        "--no-input",
+        "--target",
+        f"/work/{CONTAINER_DEPS_REL}",
+        "--",
+        *reqs,
+    ]
+
+
+def _extract_pyproject_requirements(pyproject_path: Path) -> list[str]:
+    try:
+        raw = pyproject_path.read_bytes()
+    except OSError as exc:
+        raise NeedsNetworkBuildError("needs-network-build: unreadable pyproject.toml") from exc
+    if len(raw) > MAX_REQUIREMENTS_FILE_BYTES:
+        raise NeedsNetworkBuildError("needs-network-build: pyproject.toml exceeds size limit")
+    try:
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise NeedsNetworkBuildError("needs-network-build: invalid pyproject.toml") from exc
+
+    project = doc.get("project")
+    if not isinstance(project, dict):
+        # Non-PEP-621 pyproject (e.g. Poetry/Hatch/setup.py) requires build execution.
+        if "build-system" in doc or "tool" in doc:
+            raise NeedsNetworkBuildError(
+                "needs-network-build: pyproject.toml lacks static [project] dependencies"
+            )
+        return []
+
+    dynamic = project.get("dynamic")
+    if isinstance(dynamic, list) and "dependencies" in dynamic:
+        raise NeedsNetworkBuildError("needs-network-build: dynamic project dependencies")
+
+    raw_deps: list[str] = []
+    deps = project.get("dependencies")
+    if deps is not None:
+        if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+            raise NeedsNetworkBuildError("needs-network-build: malformed [project].dependencies")
+        raw_deps.extend(deps)
+
+    opt = project.get("optional-dependencies")
+    if isinstance(opt, dict):
+        for group in ("test", "tests", "dev"):
+            vals = opt.get(group)
+            if isinstance(vals, list) and all(isinstance(d, str) for d in vals):
+                raw_deps.extend(vals)
+
+    return parse_safe_pep508_requirements(raw_deps)
 
 
 def detect_install_command(repo_dir: Path) -> list[str] | None:
@@ -210,30 +354,27 @@ def detect_install_command(repo_dir: Path) -> list[str] | None:
         return ["npm", "ci", "--ignore-scripts"]
     if (repo_dir / "package.json").is_file():
         return ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]
-    if (repo_dir / "requirements.txt").is_file():
-        return [
-            "python3",
-            "-m",
-            "pip",
-            "install",
-            "--only-binary=:all:",
-            "--target",
-            f"/work/{CONTAINER_DEPS_REL}",
-            "-r",
-            "requirements.txt",
-        ]
-    if (repo_dir / "pyproject.toml").is_file():
-        return [
-            "python3",
-            "-m",
-            "pip",
-            "install",
-            "--only-binary=:all:",
-            "--no-deps",
-            "--target",
-            f"/work/{CONTAINER_DEPS_REL}",
-            ".",
-        ]
+    req_file = repo_dir / "requirements.txt"
+    if req_file.is_file():
+        try:
+            raw = req_file.read_bytes()
+            if len(raw) > MAX_REQUIREMENTS_FILE_BYTES:
+                raise NeedsNetworkBuildError("needs-network-build: requirements.txt too large")
+            lines = raw.decode("utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise NeedsNetworkBuildError(
+                "needs-network-build: unreadable requirements.txt"
+            ) from exc
+        reqs = parse_safe_pep508_requirements(lines)
+        return _pip_install_args(reqs) if reqs else None
+    pyproject = repo_dir / "pyproject.toml"
+    if pyproject.is_file():
+        reqs = _extract_pyproject_requirements(pyproject)
+        return _pip_install_args(reqs) if reqs else None
+    if (repo_dir / "setup.py").is_file() or (repo_dir / "setup.cfg").is_file():
+        raise NeedsNetworkBuildError(
+            "needs-network-build: setup.py/setup.cfg requires build script execution"
+        )
     if (repo_dir / "Cargo.toml").is_file():
         return ["cargo", "fetch", "--locked"]
     return None
@@ -327,6 +468,10 @@ class SandboxRunner:
             "-c",
             "core.fsmonitor=false",
             "-c",
+            "core.sshCommand=false",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
             "protocol.ext.allow=never",
             "clone",
             "--depth",
@@ -350,14 +495,16 @@ class SandboxRunner:
 
     def _clean_git_env(self) -> dict[str, str]:
         """Minimal host env for cloning public repos without leaking credentials."""
-        env: dict[str, str] = {}
-        for key in ("PATH", "LANG", "LC_ALL", "TMPDIR"):
-            if key in os.environ:
-                env[key] = os.environ[key]
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        return env
+        return _clean_git_env_dict()
 
-    def _base_podman_flags(self, *, network: str, interactive: bool = False) -> list[str]:
+    def _base_podman_flags(
+        self,
+        *,
+        network: str,
+        interactive: bool = False,
+        container_name: str | None = None,
+    ) -> list[str]:
+        cname = container_name or f"upstreamer-{uuid.uuid4().hex[:12]}"
         flags = [
             self._podman_bin,
             "run",
@@ -367,6 +514,8 @@ class SandboxRunner:
             flags.append("-i")
         flags.extend(
             [
+                "--name",
+                cname,
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
                 "--pids-limit",
@@ -387,6 +536,38 @@ class SandboxRunner:
         for key, value in SAFE_CONTAINER_ENV:
             flags.extend(["-e", f"{key}={value}"])
         return flags
+
+    @staticmethod
+    def _work_mount_flags(workdir: Path, *, read_only: bool = False) -> list[str]:
+        """Mount workdir at /work, protecting .git read-only whenever /work is writable."""
+        resolved = workdir.resolve()
+        if read_only:
+            return ["-v", f"{resolved}:/work:ro"]
+        mounts = ["-v", f"{resolved}:/work:rw"]
+        git_entry = resolved / ".git"
+        if git_entry.exists():
+            mounts.extend(["-v", f"{git_entry}:/work/.git:ro"])
+        return mounts
+
+    @staticmethod
+    def _extract_container_name(cmd: list[str]) -> str | None:
+        for idx, arg in enumerate(cmd):
+            if arg == "--name" and idx + 1 < len(cmd):
+                return cmd[idx + 1]
+        return None
+
+    def _force_remove_container(self, container_name: str) -> None:
+        try:
+            self._runner(
+                [self._podman_bin, "rm", "-f", container_name],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+                env=self._podman_host_env(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
 
     def _exec_container(
         self,
@@ -413,6 +594,9 @@ class SandboxRunner:
                 timed_out=False,
             )
         except subprocess.TimeoutExpired as exc:
+            cname = self._extract_container_name(cmd)
+            if cname:
+                self._force_remove_container(cname)
             out = (
                 exc.stdout.decode("utf-8", errors="replace")
                 if isinstance(exc.stdout, bytes)
@@ -441,14 +625,14 @@ class SandboxRunner:
         workdir: Path,
         *,
         extra_args: tuple[str, ...] = (),
+        read_only_work: bool = False,
     ) -> list[str]:
         """Build the hardened podman command for an agent container."""
         image = validate_digest_image(agent.image)
         cmd = self._base_podman_flags(network="pasta:--no-map-gw", interactive=True)
+        cmd.extend(self._work_mount_flags(workdir, read_only=read_only_work))
         cmd.extend(
             [
-                "-v",
-                f"{workdir.resolve()}:/work:rw",
                 "-v",
                 f"{agent.config_dir.resolve()}:/etc/agent-config:ro",
                 "-e",
@@ -468,10 +652,13 @@ class SandboxRunner:
         *,
         extra_args: tuple[str, ...] = (),
         timeout: int | None = None,
+        read_only_work: bool = False,
     ) -> tuple[ExecResult, list[str]]:
         """Strip repo-local agent configs and run the agent in its digest-pinned container."""
         stripped = strip_repo_agent_configs(workdir)
-        cmd = self.build_agent_command(agent, workdir, extra_args=extra_args)
+        cmd = self.build_agent_command(
+            agent, workdir, extra_args=extra_args, read_only_work=read_only_work
+        )
         result = self._exec_container(cmd, stdin_text=prompt, timeout=timeout)
         return result, stripped
 
@@ -484,14 +671,8 @@ class SandboxRunner:
         """Build the hardened podman command for dependency install (no tokens, no agent config)."""
         pinned = validate_digest_image(image)
         cmd = self._base_podman_flags(network="pasta:--no-map-gw", interactive=False)
-        cmd.extend(
-            [
-                "-v",
-                f"{workdir.resolve()}:/work:rw",
-                pinned,
-                *install_cmd,
-            ]
-        )
+        cmd.extend(self._work_mount_flags(workdir, read_only=False))
+        cmd.extend([pinned, *install_cmd])
         return cmd
 
     def install_dependencies(
@@ -504,7 +685,8 @@ class SandboxRunner:
     ) -> ExecResult | None:
         """Install dependencies with lifecycle scripts off.
 
-        Raises NeedsNetworkBuildError if blocked by --only-binary or build script guards.
+        Raises NeedsNetworkBuildError if blocked by --only-binary, PEP 508 validation,
+        or build script guards; raises SandboxError on any other non-zero exit.
         """
         chosen = install_cmd if install_cmd is not None else detect_install_command(workdir)
         if not chosen:
@@ -512,8 +694,10 @@ class SandboxRunner:
         self._exclude_container_deps(workdir)
         cmd = self.build_install_command(image, workdir, chosen)
         result = self._exec_container(cmd, timeout=timeout)
-        if result.returncode != 0 and NETWORK_BUILD_ERROR_RE.search(result.combined_output):
-            raise NeedsNetworkBuildError("needs-network-build")
+        if result.returncode != 0:
+            if NETWORK_BUILD_ERROR_RE.search(result.combined_output):
+                raise NeedsNetworkBuildError("needs-network-build")
+            raise SandboxError(f"dependency install failed (exit {result.returncode})")
         return result
 
     @staticmethod
@@ -536,14 +720,8 @@ class SandboxRunner:
         """Build the hardened podman command for running tests with --network=none."""
         pinned = validate_digest_image(image)
         cmd = self._base_podman_flags(network="none", interactive=False)
-        cmd.extend(
-            [
-                "-v",
-                f"{workdir.resolve()}:/work:rw",
-                pinned,
-                *test_cmd,
-            ]
-        )
+        cmd.extend(self._work_mount_flags(workdir, read_only=False))
+        cmd.extend([pinned, *test_cmd])
         return cmd
 
     def run_tests(

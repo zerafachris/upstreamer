@@ -11,8 +11,8 @@ import yaml
 from jsonschema import Draft202012Validator
 
 from upstreamer.validate import (
-    FORBIDDEN_SCRATCH_ROOTS,
     ValidationError,
+    is_forbidden_scratch_path,
     validate_digest_image,
     validate_repo_slug,
     validate_slug_part,
@@ -300,12 +300,15 @@ def load_config(path: Path) -> ControlConfig:
             raise ValidationError(f"duplicate agent name: {name}")
         seen_agent_names.add(name)
         image = validate_digest_image(a["image"])
+        cfg_dir = Path(a["config_dir"])
+        if not cfg_dir.is_absolute():
+            raise ValidationError(f"agent {name} config_dir must be an absolute path")
         agents.append(
             AgentConfig(
                 name=name,
                 image=image,
                 command=tuple(a["command"]),
-                config_dir=Path(a["config_dir"]),
+                config_dir=cfg_dir,
             )
         )
 
@@ -346,8 +349,20 @@ def load_config(path: Path) -> ControlConfig:
     scratch = Path(sb_raw["scratch"])
     if not scratch.is_absolute():
         raise ValidationError("sandbox.scratch must be an absolute path")
-    if scratch.resolve() in FORBIDDEN_SCRATCH_ROOTS:
-        raise ValidationError("sandbox.scratch cannot be /, /tmp, or /var/tmp")
+    if is_forbidden_scratch_path(scratch):
+        raise ValidationError("sandbox.scratch cannot be / or under /tmp or /var/tmp")
+
+    scratch_res = scratch.resolve()
+    for agent in agents:
+        cfg_res = agent.config_dir.resolve()
+        if (
+            cfg_res == scratch_res
+            or scratch_res in cfg_res.parents
+            or cfg_res in scratch_res.parents
+        ):
+            raise ValidationError(
+                f"agent {agent.name} config_dir must not overlap sandbox.scratch"
+            )
 
     memory = sb_raw.get("memory", "2g")
     if not MEMORY_RE.fullmatch(memory):
