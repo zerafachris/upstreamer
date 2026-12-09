@@ -81,6 +81,7 @@ LOOPBACK_V6 = ipaddress.IPv6Address(1)
 
 SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "dist", "build"}
 MAX_SCAN_BYTES = 10 * 1024 * 1024
+CHUNK_OVERLAP_BYTES = 4096
 
 
 def load_deny_list(path: Path | None) -> list[str]:
@@ -233,6 +234,36 @@ def iter_files(paths: list[Path]) -> list[Path]:
     return result
 
 
+def scan_file(
+    file_path: Path,
+    *,
+    chunk_bytes: int = MAX_SCAN_BYTES,
+    overlap_bytes: int = CHUNK_OVERLAP_BYTES,
+    allowed_emails: set[str] | None = None,
+    deny_terms: list[str] | None = None,
+) -> list[str]:
+    """Scan an entire file in overlapping bounded chunks so large files cannot bypass scanning."""
+    effective_chunk = max(1, chunk_bytes)
+    effective_overlap = (
+        min(max(0, overlap_bytes), effective_chunk - 1) if effective_chunk > 1 else 0
+    )
+    seen: set[str] = set()
+    findings: list[str] = []
+    tail = b""
+    with file_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(effective_chunk)
+            if not chunk:
+                break
+            window = tail + chunk
+            for hit in scan_bytes(window, allowed_emails=allowed_emails, deny_terms=deny_terms):
+                if hit not in seen:
+                    seen.add(hit)
+                    findings.append(hit)
+            tail = window[-effective_overlap:] if effective_overlap > 0 else b""
+    return findings
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Scan repository files for accidental leaks.")
     parser.add_argument("paths", nargs="*", default=["."], help="Files or directories to scan.")
@@ -254,13 +285,11 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = 0
     for file_path in iter_files([Path(p) for p in args.paths]):
         try:
-            with file_path.open("rb") as fh:
-                raw = fh.read(MAX_SCAN_BYTES)
+            hits = scan_file(file_path, deny_terms=deny_terms)
         except OSError as exc:
             print(f"error reading {file_path}: {exc}", file=sys.stderr)
             exit_code = 1
             continue
-        hits = scan_bytes(raw, deny_terms=deny_terms)
         if hits:
             exit_code = 1
             for hit in hits:

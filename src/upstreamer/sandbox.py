@@ -95,6 +95,7 @@ _ALLOWED_CARGO_SOURCES = frozenset(
 )
 _ALLOWED_NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
 _SAFE_NPM_SPEC_RE = re.compile(r"^[~^><=0-9A-Za-z.*+ _|-]+$")
+_NPM_FROM_PREFIX_RE = re.compile(r"^(?:@[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9._-]+)@")
 _UNSAFE_NPM_SPEC_TOKENS = ("://", ":", "/", "\\", "@", "`", "$", ";", "&")
 _NPM_DEP_MAP_KEYS = (
     "dependencies",
@@ -124,6 +125,7 @@ CONTAINER_TMPFS_SPEC = "/tmp:size=512m,nosuid,nodev"  # noqa: S108 (container-pr
 CONTAINER_TMPFS_NOEXEC_SPEC = "/tmp:size=512m,nosuid,nodev,noexec"  # noqa: S108 (container-private tmpfs)
 CONTAINER_DEPS_REL = ".upstreamer-deps"
 CONTAINER_DEPS_MOUNT = "/opt/upstreamer-deps"
+CONTAINER_CARGO_HOME = f"{CONTAINER_DEPS_MOUNT}/cargo"
 
 SAFE_CONTAINER_ENV: tuple[tuple[str, str], ...] = (
     ("HOME", "/tmp"),  # noqa: S108 (container-private tmpfs)
@@ -502,6 +504,15 @@ def _validate_npm_version_spec(spec: Any, *, source: str) -> None:
         )
 
 
+def _validate_npm_from_spec(spec: Any, *, source: str) -> None:
+    if not isinstance(spec, str):
+        raise NeedsNetworkBuildError(f"needs-network-build: non-string 'from' field in {source}")
+    cleaned = spec.strip()
+    match = _NPM_FROM_PREFIX_RE.match(cleaned)
+    remainder = cleaned[match.end() :] if match else cleaned
+    _validate_npm_version_spec(remainder, source=source)
+
+
 def _validate_npm_nested_map(mapping: Any, *, source: str) -> None:
     if not isinstance(mapping, dict):
         raise NeedsNetworkBuildError(f"needs-network-build: malformed overrides map in {source}")
@@ -571,6 +582,8 @@ def _validate_npm_v1_dependencies(deps: Any) -> None:
             )
         if "version" in entry:
             _validate_npm_version_spec(entry["version"], source="package-lock.json")
+        if "from" in entry:
+            _validate_npm_from_spec(entry["from"], source="package-lock.json")
         if entry.get("bundled") is not True:
             _validate_npm_resolved_url(entry.get("resolved"))
         elif "resolved" in entry:
@@ -600,11 +613,15 @@ def _validate_npm_lockfile(raw: bytes) -> None:
                 )
             if pkg_path == "":
                 _validate_npm_package_maps(entry, source="package-lock.json")
+                if "from" in entry:
+                    _validate_npm_from_spec(entry["from"], source="package-lock.json")
                 if "resolved" in entry:
                     _validate_npm_resolved_url(entry["resolved"])
                 continue
             if "version" in entry:
                 _validate_npm_version_spec(entry["version"], source="package-lock.json")
+            if "from" in entry:
+                _validate_npm_from_spec(entry["from"], source="package-lock.json")
             if entry.get("link") is True:
                 if "resolved" in entry:
                     _validate_npm_resolved_url(entry["resolved"], allow_local_link=True)
@@ -888,13 +905,21 @@ class SandboxRunner:
         return resolved.parent / f".deps-{resolved.name}"
 
     @staticmethod
-    def _remove_repo_deps_dir(workdir: Path) -> None:
+    def _safe_remove_path(path: Path) -> None:
+        """Delete a file, symlink, or directory tree without following symlinks."""
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+
+    @classmethod
+    def _remove_repo_deps_dir(cls, workdir: Path) -> None:
         """Delete any pre-existing .upstreamer-deps tracked or dropped inside an untrusted repo."""
-        stale = workdir / CONTAINER_DEPS_REL
-        if stale.is_symlink() or stale.is_file():
-            stale.unlink()
-        elif stale.is_dir():
-            shutil.rmtree(stale)
+        cls._safe_remove_path(workdir / CONTAINER_DEPS_REL)
+
+    def cleanup_deps_dir(self, workdir: Path) -> None:
+        """Remove the sibling container-external dependency directory if present."""
+        self._safe_remove_path(self.deps_dir_for(workdir))
 
     def cleanup_active_containers(self) -> None:
         """Force-remove any currently tracked running containers (used on SIGTERM/SIGINT)."""
@@ -948,11 +973,9 @@ class SandboxRunner:
         """Clone a target repository into its isolated scratch dir with git hooks disabled."""
         dest = self.repo_scratch_dir(repo, progress_dir=progress_dir, home_dir=home_dir)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            shutil.rmtree(dest)
+        self._safe_remove_path(dest)
         deps_dir = self.deps_dir_for(dest)
-        if deps_dir.exists():
-            shutil.rmtree(deps_dir)
+        self._safe_remove_path(deps_dir)
         cmd = [
             self._git_bin,
             "-c",
@@ -1181,6 +1204,7 @@ class SandboxRunner:
         )
         cmd.extend(self._work_mount_flags(workdir, read_only=False))
         cmd.extend(["-v", f"{effective_deps}:{CONTAINER_DEPS_MOUNT}:rw"])
+        cmd.extend(["-e", f"CARGO_HOME={CONTAINER_CARGO_HOME}"])
         cmd.extend([pinned, *install_cmd])
         return cmd
 
@@ -1202,9 +1226,9 @@ class SandboxRunner:
         if not chosen:
             return None
         deps_dir = self.deps_dir_for(workdir)
-        if deps_dir.exists():
-            shutil.rmtree(deps_dir)
-        deps_dir.mkdir(parents=True, exist_ok=True)
+        self._safe_remove_path(deps_dir)
+        deps_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+        deps_dir.chmod(0o700)
         self._exclude_container_deps(workdir)
         cmd = self.build_install_command(image, workdir, chosen, deps_dir=deps_dir)
         result = self._exec_container(cmd, timeout=timeout)
@@ -1245,6 +1269,7 @@ class SandboxRunner:
         if effective_deps.is_dir():
             cmd.extend(["-v", f"{effective_deps}:{CONTAINER_DEPS_MOUNT}:ro"])
         cmd.extend(["-e", f"PYTHONPATH={CONTAINER_DEPS_MOUNT}"])
+        cmd.extend(["-e", f"CARGO_HOME={CONTAINER_CARGO_HOME}"])
         cmd.extend([pinned, *test_cmd])
         return cmd
 

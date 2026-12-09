@@ -159,6 +159,8 @@ class ProgressRepo:
             if resolved_token:
                 env["GH_TOKEN"] = resolved_token
                 env.pop("GH_CONFIG_DIR", None)
+                env.pop("XDG_CONFIG_HOME", None)
+                env.pop("HOME", None)
         return env
 
     def _git_base_flags(self) -> list[str]:
@@ -177,11 +179,11 @@ class ProgressRepo:
             "-c",
             "credential.helper=",
         ]
-        if self._cfg.write_back == "pr" and self._cfg.effective_progress_url().lower().startswith(
-            "https://"
-        ):
-            gh_q = shlex.quote(self._cfg.gh_bin)
-            flags.extend(["-c", f"credential.helper=!{gh_q} auth git-credential"])
+        if self._cfg.write_back == "pr":
+            flags.extend(["-c", "core.sshCommand=false"])
+            if self._cfg.effective_progress_url().lower().startswith("https://"):
+                gh_q = shlex.quote(self._cfg.gh_bin)
+                flags.extend(["-c", f"credential.helper=!{gh_q} auth git-credential"])
         return flags
 
     def _git(self, args: list[str], *, cwd: Path | None = None, check: bool = True) -> str:

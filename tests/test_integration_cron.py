@@ -597,6 +597,7 @@ def test_integration_maintain_flow_updates_branch_and_comments(tmp_path: Path) -
                         "title": "Fix add()",
                         "reviewDecision": "CHANGES_REQUESTED",
                         "headRefName": "upstreamer/maintain-acme-demo-pr42",
+                        "headRepositoryOwner": {"login": "example-user"},
                         "reviews": [
                             {"state": "CHANGES_REQUESTED", "body": "Please fix subtraction bug."}
                         ],

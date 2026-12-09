@@ -154,6 +154,7 @@ def test_refresh_prs_and_queue_enqueues_maintain_for_changes_requested(tmp_path:
                         "reviewDecision": "CHANGES_REQUESTED",
                         "statusCheckRollup": [{"conclusion": "SUCCESS"}],
                         "headRefName": "upstreamer/fix-parser",
+                        "headRepositoryOwner": {"login": "example-user"},
                         "updatedAt": "2026-12-09T10:00:00Z",
                     }
                 ),

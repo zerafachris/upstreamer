@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import signal
+import stat
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from scripts import leak_check
 from scripts.leak_check import main as leak_check_main
 
 from upstreamer.config import (
@@ -29,7 +32,12 @@ from upstreamer.config import (
 )
 from upstreamer.github import GitHubClient, GitHubError
 from upstreamer.progress import ProgressRepo
-from upstreamer.queue import CronRunner, _touches_workflow_files, refresh_prs_and_queue
+from upstreamer.queue import (
+    CronRunner,
+    _touches_workflow_files,
+    parse_reply_line,
+    refresh_prs_and_queue,
+)
 from upstreamer.readme import escape_md
 from upstreamer.sandbox import (
     CONTAINER_DEPS_MOUNT,
@@ -1313,3 +1321,461 @@ def test_direct_mode_rejects_private_repo_even_with_pull_only() -> None:
     )
     assert not rep.ok
     assert any("private repository" in e for e in rep.errors)
+
+
+def test_npm_lockfile_rejects_unsafe_from_specifiers(tmp_path: Path) -> None:
+    # 1. Valid registry "from" specifiers (unscoped and scoped) are allowed
+    good_repo = tmp_path / "npm-good-from"
+    good_repo.mkdir()
+    (good_repo / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 2,
+                "packages": {
+                    "": {"dependencies": {"lodash": "^4.17.21"}},
+                    "node_modules/lodash": {
+                        "version": "4.17.21",
+                        "from": "lodash@^4.17.21",
+                        "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+                    },
+                    "node_modules/@types/node": {
+                        "version": "20.0.0",
+                        "from": "@types/node@^20.0.0",
+                        "resolved": "https://registry.npmjs.org/@types/node/-/node-20.0.0.tgz",
+                    },
+                },
+                "dependencies": {
+                    "lodash": {
+                        "version": "4.17.21",
+                        "from": "lodash@^4.17.21",
+                        "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert detect_install_command(good_repo) is not None
+
+    # 2. Unsafe "from" in packages map must be rejected
+    bad_pkgs = tmp_path / "npm-bad-from-packages"
+    bad_pkgs.mkdir()
+    (bad_pkgs / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {},
+                    "node_modules/evil": {
+                        "version": "1.0.0",
+                        "from": "evil@git+https://attacker.example/evil.git",
+                        "resolved": "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(NeedsNetworkBuildError):
+        detect_install_command(bad_pkgs)
+
+    # 3. Unsafe "from" in v1 dependencies map must be rejected
+    bad_v1 = tmp_path / "npm-bad-from-v1"
+    bad_v1.mkdir()
+    (bad_v1 / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 1,
+                "dependencies": {
+                    "evil": {
+                        "version": "1.0.0",
+                        "from": "https://attacker.example/evil.tgz",
+                        "resolved": "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(NeedsNetworkBuildError):
+        detect_install_command(bad_v1)
+
+    # 4. Unsafe "from" with file: spec must be rejected
+    bad_file = tmp_path / "npm-bad-from-file"
+    bad_file.mkdir()
+    (bad_file / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 2,
+                "packages": {
+                    "": {},
+                    "node_modules/local": {
+                        "version": "1.0.0",
+                        "from": "local@file:../outside",
+                        "resolved": "https://registry.npmjs.org/local/-/local-1.0.0.tgz",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(NeedsNetworkBuildError):
+        detect_install_command(bad_file)
+
+
+def test_cargo_home_persists_in_install_and_offline_test_commands(tmp_path: Path) -> None:
+    cfg = _control_cfg(tmp_path)
+    sb = SandboxRunner(cfg.sandbox)
+    repo = tmp_path / "scratch" / "acme__rustdemo"
+    repo.mkdir(parents=True)
+    deps_dir = sb.deps_dir_for(repo)
+    deps_dir.mkdir(parents=True)
+
+    install_cmd = sb.build_install_command(DIGEST, repo, ["cargo", "fetch", "--locked"])
+    test_cmd = sb.build_test_command(DIGEST, repo, ["cargo", "test", "--offline"])
+
+    expected_cargo_env = f"CARGO_HOME={CONTAINER_DEPS_MOUNT}/cargo"
+    assert expected_cargo_env in install_cmd
+    assert expected_cargo_env in test_cmd
+    assert "--network=none" in test_cmd
+    assert f"{deps_dir.resolve()}:{CONTAINER_DEPS_MOUNT}:ro" in test_cmd
+
+
+def test_missing_head_owner_is_rejected_in_refresh_and_maintain(tmp_path: Path) -> None:
+    cfg = _control_cfg(tmp_path)
+    sc = Scanner.from_config(cfg)
+
+    # 1. refresh_prs_and_queue must NOT enqueue maintain when headRepositoryOwner is missing
+    def fake_gh_missing_owner(cmd, **kwargs):
+        if "search/issues" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "items": [
+                            {
+                                "html_url": "https://github.com/acme/demo/pull/9",
+                                "title": "Fix widget",
+                                "state": "open",
+                                "created_at": "2026-12-08T10:00:00Z",
+                                "updated_at": "2026-12-09T10:00:00Z",
+                                "pull_request": {"merged_at": None},
+                            }
+                        ]
+                    }
+                ),
+                stderr="",
+            )
+        if "pr" in cmd and "view" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "state": "OPEN",
+                        "reviewDecision": "CHANGES_REQUESTED",
+                        "statusCheckRollup": [{"conclusion": "FAILURE"}],
+                        "headRefName": "upstreamer/fix-9",
+                        "updatedAt": "2026-12-09T10:00:00Z",
+                    }
+                ),
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    gh = GitHubClient(scanner=sc, runner=fake_gh_missing_owner)
+    _, queue = refresh_prs_and_queue(gh, cfg, [], [], now=NOW)
+    assert queue == []
+
+    # 2. _execute_maintain must drop the task when headRepositoryOwner is missing/empty
+    bare_prog = _init_progress_bare(
+        tmp_path,
+        queue=[
+            {
+                "id": "m-no-owner",
+                "kind": "maintain",
+                "repo": "acme/demo",
+                "title": "Follow up on PR #9",
+                "score": 90,
+                "status": "pending",
+                "pr_number": 9,
+            }
+        ],
+    )
+    cfg2 = _control_cfg(tmp_path, progress_url=str(bare_prog))
+    sc2 = Scanner.from_config(cfg2)
+
+    def fake_gh_maintain_no_owner(cmd, **kwargs):
+        if "pr" in cmd and "view" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "title": "Fix widget",
+                        "reviewDecision": "CHANGES_REQUESTED",
+                        "headRefName": "upstreamer/fix-9",
+                        "reviews": [],
+                        "comments": [],
+                        "statusCheckRollup": [],
+                    }
+                ),
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    def fake_podman_no_clone(cmd, **kwargs):
+        if cmd[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout="podman 5.0", stderr="")
+        raise AssertionError("must not clone or invoke container when head owner is missing")
+
+    gh2 = GitHubClient(scanner=sc2, runner=fake_gh_maintain_no_owner)
+    sb2 = SandboxRunner(cfg2.sandbox, runner=fake_podman_no_clone)
+    prog2 = ProgressRepo(cfg2, checkout_dir=tmp_path / "prog-no-owner", scanner=sc2, github=gh2)
+    runner = CronRunner(
+        cfg2,
+        progress=prog2,
+        github=gh2,
+        sandbox=sb2,
+        scanner=sc2,
+        now_fn=lambda: NOW,
+        preflight_readers=(lambda: 1.0, lambda: 8192),
+    )
+    out = runner.run(dry_run=True, run_id="cron-no-owner", skip_github_refresh=True)
+    assert out.followups_done == 0
+    queue_after = json.loads((prog2.checkout_dir / "state" / "queue.json").read_text())
+    assert queue_after[0]["status"] == "dropped"
+
+
+def test_deps_dir_permissions_symlink_safety_and_cleanup(tmp_path: Path) -> None:
+    cfg = _control_cfg(tmp_path)
+
+    def fake_ok(cmd, **kwargs):
+        if cmd[0] == "git":
+            return subprocess.run(cmd, **kwargs)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    sb = SandboxRunner(cfg.sandbox, runner=fake_ok)
+    scratch_repo = tmp_path / "scratch" / "acme__demo"
+    scratch_repo.mkdir(parents=True)
+    (scratch_repo / "requirements.txt").write_text("pytest==8.0.0\n", encoding="utf-8")
+
+    # Pre-create .deps-<name> as a symlink to an outside victim dir
+    victim = tmp_path / "victim-dir"
+    victim.mkdir()
+    victim_file = victim / "keep.txt"
+    victim_file.write_text("important\n", encoding="utf-8")
+    deps_dir = sb.deps_dir_for(scratch_repo)
+    deps_dir.symlink_to(victim)
+
+    sb.install_dependencies(scratch_repo, image=DIGEST)
+    assert victim_file.exists(), "symlink target must never be deleted by rmtree"
+    assert deps_dir.is_dir() and not deps_dir.is_symlink()
+    assert stat.S_IMODE(deps_dir.stat().st_mode) == 0o700
+
+    # cleanup_deps_dir removes it safely
+    sb.cleanup_deps_dir(scratch_repo)
+    assert not deps_dir.exists()
+
+    # End-to-end CronRunner cleans up .deps-<name> in finally after task completes/fails
+    bare_prog = _init_progress_bare(
+        tmp_path,
+        queue=[
+            {
+                "id": "c-cleanup",
+                "kind": "contribute",
+                "repo": "acme/cleanup-demo",
+                "title": "Fix bug",
+                "score": 90,
+                "status": "pending",
+            }
+        ],
+    )
+    upstream = tmp_path / "cleanup-up.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(upstream))
+    seed = tmp_path / "cleanup-seed"
+    _git(tmp_path, "clone", str(upstream), str(seed))
+    _git(seed, "config", "user.name", "maint")
+    _git(seed, "config", "user.email", "1+maint@users.noreply.github.com")
+    (seed / "requirements.txt").write_text("pytest==8.0.0\n", encoding="utf-8")
+    _git(seed, "add", "-A")
+    _git(seed, "commit", "-m", "init")
+    _git(seed, "push", "origin", "HEAD:refs/heads/main")
+
+    cfg2 = _control_cfg(tmp_path, progress_url=str(bare_prog))
+    sc2 = Scanner.from_config(cfg2)
+    deps_seen_during_install: list[bool] = []
+
+    def fake_gh_404(cmd, **kwargs):
+        if "contents/" in " ".join(cmd):
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 404 Not Found")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def fake_podman_flow(cmd, **kwargs):
+        if cmd[0] == "git":
+            return subprocess.run(cmd, **kwargs)
+        if cmd[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout="podman 5.0", stderr="")
+        if "pip" in cmd:
+            expected = cfg2.sandbox.scratch.resolve() / ".deps-acme__cleanup-demo"
+            deps_seen_during_install.append(expected.is_dir())
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        if "opencode" in cmd:
+            return SimpleNamespace(returncode=0, stdout="CONFIDENCE: 8/10\n", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="tests failed")
+
+    gh2 = GitHubClient(scanner=sc2, runner=fake_gh_404)
+    sb2 = SandboxRunner(cfg2.sandbox, runner=fake_podman_flow)
+    prog2 = ProgressRepo(cfg2, checkout_dir=tmp_path / "prog-cleanup", scanner=sc2, github=gh2)
+    runner = CronRunner(
+        cfg2,
+        progress=prog2,
+        github=gh2,
+        sandbox=sb2,
+        scanner=sc2,
+        now_fn=lambda: NOW,
+        preflight_readers=(lambda: 1.0, lambda: 8192),
+        target_url_fn=lambda _r: str(upstream),
+    )
+    runner.run(dry_run=True, run_id="cron-cleanup", skip_github_refresh=True)
+    assert deps_seen_during_install == [True]
+    assert not (cfg2.sandbox.scratch.resolve() / ".deps-acme__cleanup-demo").exists()
+
+
+def test_scanner_scrub_redacts_full_email_before_excluded_domain() -> None:
+    sc = Scanner(
+        excluded_email_domains=("corp.example",),
+        deny_terms=("secret-project",),
+    )
+    user_addr = "al" + "ice" + "@" + "corp.example"
+    sample = f"Mail {user_addr} about corp.example and secret-project"
+    scrubbed = sc.scrub(sample)
+    assert "al" + "ice" not in scrubbed
+    assert "corp.example" not in scrubbed
+    assert "secret-project" not in scrubbed
+    assert "[redacted-email]" in scrubbed
+    assert "[redacted-domain]" in scrubbed
+    assert "[redacted-private]" in scrubbed
+
+    reply = parse_reply_line(
+        f"REPLY: Fixed issue for secret-project ({user_addr})",
+        scanner=sc,
+    )
+    assert "secret-project" not in reply
+    assert "al" + "ice" not in reply
+    assert "corp.example" not in reply
+
+
+def test_leak_check_scans_past_chunk_boundary(tmp_path: Path) -> None:
+    secret = "ghp_" + "Z" * 36
+    # 1. Secret strictly past chunk_bytes
+    past = tmp_path / "past.txt"
+    past.write_bytes(b"a" * 600 + b"\n" + secret.encode("ascii") + b"\n")
+    hits_past = leak_check.scan_file(past, chunk_bytes=512, overlap_bytes=128)
+    assert hits_past
+
+    # 2. Secret straddling the exact chunk_bytes boundary
+    straddle = tmp_path / "straddle.txt"
+    straddle.write_bytes(b"a" * 500 + b" " + secret.encode("ascii") + b" " + b"b" * 100)
+    hits_straddle = leak_check.scan_file(straddle, chunk_bytes=512, overlap_bytes=128)
+    assert hits_straddle
+
+
+def test_assert_clean_git_commit_scans_merge_commits(tmp_path: Path) -> None:
+    repo = tmp_path / "merge-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "example-user")
+    _git(repo, "config", "user.email", "12345+example-user@users.noreply.github.com")
+    (repo / "base.txt").write_text("clean\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "initial")
+
+    _git(repo, "checkout", "-b", "feature")
+    (repo / "leaked.txt").write_text("token=" + "ghp_" + "M" * 36 + "\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "feature commit")
+
+    _git(repo, "checkout", "main")
+    (repo / "other.txt").write_text("also clean\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "main progress")
+
+    _git(repo, "merge", "--no-ff", "feature", "-m", "merge feature")
+
+    sc = Scanner(allowed_emails=("12345+example-user@users.noreply.github.com",))
+    with pytest.raises(ScanBlockedError):
+        sc.assert_clean_git_commit(repo, ref="HEAD")
+
+
+def test_progress_pr_mode_disables_ssh_and_isolates_home_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _control_cfg(tmp_path, write_back="pr", gh_bin="gh")
+    sc = Scanner.from_config(cfg)
+    prog = ProgressRepo(cfg, checkout_dir=tmp_path / "prog-pr", scanner=sc)
+
+    flags = prog._git_base_flags()
+    assert "core.sshCommand=false" in flags
+
+    monkeypatch.setenv("UPSTREAMER_PROGRESS_TOKEN", "github_pat_" + "5" * 36)
+    monkeypatch.setenv("HOME", str(tmp_path / "ambient-home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "ambient-xdg"))
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "ambient-gh"))
+    env = prog._git_env()
+    assert env["GH_TOKEN"] == "github_pat_" + "5" * 36
+    assert "HOME" not in env
+    assert "XDG_CONFIG_HOME" not in env
+    assert "GH_CONFIG_DIR" not in env
+
+
+def test_cron_runner_signal_handler_cleans_up_active_containers(tmp_path: Path) -> None:
+    bare_prog = _init_progress_bare(tmp_path)
+    cfg = _control_cfg(tmp_path, progress_url=str(bare_prog))
+    sc = Scanner.from_config(cfg)
+    removed_containers: list[str] = []
+
+    def fake_podman(cmd, **kwargs):
+        if cmd[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout="podman 5.0", stderr="")
+        if cmd[1:3] == ["rm", "-f"]:
+            removed_containers.append(cmd[3])
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    gh = GitHubClient(
+        scanner=sc, runner=lambda cmd, **kw: SimpleNamespace(returncode=0, stdout="", stderr="")
+    )
+    sb = SandboxRunner(cfg.sandbox, runner=fake_podman)
+    prog = ProgressRepo(cfg, checkout_dir=tmp_path / "prog-sig", scanner=sc, github=gh)
+
+    orig_term = signal.getsignal(signal.SIGTERM)
+    orig_int = signal.getsignal(signal.SIGINT)
+    handler_raised: list[int] = []
+    orig_sync = prog.sync
+
+    def sync_and_trigger_signal() -> None:
+        orig_sync()
+        sb._active_containers.add("upstreamer-sig-test")
+        active_handler = signal.getsignal(signal.SIGTERM)
+        assert callable(active_handler)
+        try:
+            active_handler(signal.SIGTERM, None)
+        except SystemExit as exc:
+            handler_raised.append(int(exc.code))
+
+    prog.sync = sync_and_trigger_signal  # type: ignore[method-assign]
+
+    runner = CronRunner(
+        cfg,
+        progress=prog,
+        github=gh,
+        sandbox=sb,
+        scanner=sc,
+        now_fn=lambda: NOW,
+        preflight_readers=(lambda: 1.0, lambda: 8192),
+    )
+    runner.run(dry_run=True, run_id="cron-sig", skip_github_refresh=True)
+    assert handler_raised == [128 + signal.SIGTERM]
+    assert removed_containers == ["upstreamer-sig-test"]
+    assert not sb._active_containers
+    assert signal.getsignal(signal.SIGTERM) is orig_term
+    assert signal.getsignal(signal.SIGINT) is orig_int

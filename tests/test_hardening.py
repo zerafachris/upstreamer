@@ -595,6 +595,7 @@ def test_refresh_does_not_re_enqueue_already_handled_maintain(tmp_path: Path) ->
                     "reviewDecision": "CHANGES_REQUESTED",
                     "statusCheckRollup": [],
                     "headRefName": "upstreamer/fix",
+                    "headRepositoryOwner": {"login": "example-user"},
                     "updatedAt": "2026-12-09T10:00:00Z",
                 }
             ),

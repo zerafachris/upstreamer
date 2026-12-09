@@ -229,12 +229,12 @@ class Scanner:
 
     def scrub(self, text: str, *, max_chars: int = 400) -> str:
         """Scrub secrets, emails, IPs, paths, excluded domains, and private deny-list terms."""
-        cleaned = text
+        cleaned = _scrub_builtin_patterns(text)
         for term in self._deny_terms:
             cleaned = re.sub(re.escape(term), "[redacted-private]", cleaned, flags=re.IGNORECASE)
         for domain in self._excluded_domains:
             cleaned = re.sub(re.escape(domain), "[redacted-domain]", cleaned, flags=re.IGNORECASE)
-        return scrub_summary(cleaned, max_chars=max_chars)
+        return _collapse_and_truncate(cleaned, max_chars=max_chars)
 
     def assert_clean_text(self, text: str, *, artifact: str = "text") -> None:
         hits = self.scan_text(text, artifact=artifact)
@@ -290,13 +290,14 @@ class Scanner:
         all_hits.extend(self.scan_text(meta, artifact=f"commit-meta:{ref}"))
         patch = _git_stdout(
             repo_dir,
-            ["show", "--format=", "--no-color", "--no-ext-diff", "--no-textconv", ref, "--"],
+            ["show", "-m", "--format=", "--no-color", "--no-ext-diff", "--no-textconv", ref, "--"],
         )
         all_hits.extend(self.scan_text(patch, artifact=f"commit-diff:{ref}"))
         names_raw = _git_bytes(
             repo_dir,
             [
                 "diff-tree",
+                "-m",
                 "--root",
                 "--no-commit-id",
                 "--name-only",
@@ -307,7 +308,7 @@ class Scanner:
                 "--",
             ],
         )
-        for rel in _parse_nul_paths(names_raw):
+        for rel in dict.fromkeys(_parse_nul_paths(names_raw)):
             blob = _git_bytes(repo_dir, ["show", f"{ref}:{rel}"])
             all_hits.extend(self.scan_bytes(blob, artifact=f"{ref}:{rel}"))
         if all_hits:
@@ -405,8 +406,8 @@ def _git_bytes(repo_dir: Path, args: list[str]) -> bytes:
     return proc.stdout
 
 
-def scrub_summary(text: str, *, max_chars: int = 400) -> str:
-    """Produce a short, single-paragraph scrubbed summary safe for NOTES.md and run reports."""
+def _scrub_builtin_patterns(text: str) -> str:
+    """Scrub secrets, non-noreply emails, host paths, internal domains, and private IPs."""
     cleaned = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     for _, pat in SECRET_PATTERNS:
         cleaned = pat.sub("[redacted-secret]", cleaned)
@@ -424,7 +425,16 @@ def scrub_summary(text: str, *, max_chars: int = 400) -> str:
         lambda m: "[redacted-ip]" if _check_ipv6(m.group(0)) else m.group(0),
         cleaned,
     )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _collapse_and_truncate(text: str, *, max_chars: int = 400) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip()
     if len(cleaned) > max_chars:
         cleaned = cleaned[: max_chars - 3].rstrip() + "..."
     return cleaned
+
+
+def scrub_summary(text: str, *, max_chars: int = 400) -> str:
+    """Produce a short, single-paragraph scrubbed summary safe for NOTES.md and run reports."""
+    return _collapse_and_truncate(_scrub_builtin_patterns(text), max_chars=max_chars)

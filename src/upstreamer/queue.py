@@ -123,10 +123,13 @@ def parse_confidence(text: str) -> int | None:
     return val if 1 <= val <= 10 else None
 
 
-def parse_reply_line(text: str) -> str:
+def parse_reply_line(text: str, *, scanner: Scanner | None = None) -> str:
     m = REPLY_RE.search(text or "")
     if m:
-        return scrub_summary(m.group(1).strip(), max_chars=400)
+        raw = m.group(1).strip()
+        if scanner is not None:
+            return scanner.scrub(raw, max_chars=400)
+        return scrub_summary(raw, max_chars=400)
     return "Updated branch to address review feedback and verified tests locally."
 
 
@@ -334,7 +337,7 @@ def refresh_prs_and_queue(
         existing_by_key[key] = pr
 
         head_owner = _extract_head_repo_owner(detail)
-        if head_owner and head_owner.lower() != config.identity.github_user.lower():
+        if not head_owner or head_owner.lower() != config.identity.github_user.lower():
             continue
 
         needs_attention = review in {"CHANGES_REQUESTED", "COMMENTED"} or ci == "FAIL"
@@ -691,8 +694,20 @@ class CronRunner:
         task["attempts"] = int(task.get("attempts") or 0) + 1
         task["updated_at"] = now_iso
 
-        if task["kind"] == "contribute":
-            return self._execute_contribute(
+        try:
+            if task["kind"] == "contribute":
+                return self._execute_contribute(
+                    task,
+                    task_id=task_id,
+                    repo=f"{owner}/{name}",
+                    prs=prs,
+                    excluded=excluded,
+                    usage=usage,
+                    dry_run=dry_run,
+                    events=events,
+                    now_iso=now_iso,
+                )
+            return self._execute_maintain(
                 task,
                 task_id=task_id,
                 repo=f"{owner}/{name}",
@@ -703,17 +718,14 @@ class CronRunner:
                 events=events,
                 now_iso=now_iso,
             )
-        return self._execute_maintain(
-            task,
-            task_id=task_id,
-            repo=f"{owner}/{name}",
-            prs=prs,
-            excluded=excluded,
-            usage=usage,
-            dry_run=dry_run,
-            events=events,
-            now_iso=now_iso,
-        )
+        finally:
+            try:
+                scratch_dir = self._sandbox.repo_scratch_dir(
+                    f"{owner}/{name}", progress_dir=self._progress.checkout_dir
+                )
+                self._sandbox.cleanup_deps_dir(scratch_dir)
+            except Exception:
+                logger.debug("skipping deps cleanup for %s/%s", owner, name)
 
     def _execute_contribute(
         self,
@@ -1027,12 +1039,13 @@ class CronRunner:
                 events.append(f"Excluded {repo}: {reason}.")
                 return "dropped", "none"
 
-        # Verify PR head belongs to the configured github_user fork when reported.
-        head_owner = fb_data.get("head_repo_owner")
-        if head_owner and str(head_owner).lower() != self._cfg.identity.github_user.lower():
+        # Verify PR head belongs to the configured github_user fork (fail closed if missing).
+        head_owner = str(fb_data.get("head_repo_owner") or "").strip()
+        if not head_owner or head_owner.lower() != self._cfg.identity.github_user.lower():
             task["status"] = "dropped"
             events.append(
-                f"Dropped maintain {task_id}: PR head owner does not match configured user."
+                f"Dropped maintain {task_id}: PR head owner is missing or does not match "
+                "configured user."
             )
             return "dropped", "none"
 
@@ -1127,7 +1140,7 @@ class CronRunner:
         restore_tracked_paths(workdir, stripped_paths)
         self._configure_git_identity(workdir)
         self._repo_git(workdir, ["add", "-A"])
-        reply = parse_reply_line(out)
+        reply = parse_reply_line(out, scanner=self._scanner)
         try:
             self._scanner.assert_clean_text(reply, artifact=f"pr-reply:{task_id}")
         except ScanBlockedError as exc:
