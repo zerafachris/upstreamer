@@ -921,6 +921,10 @@ class SandboxRunner:
         """Remove the sibling container-external dependency directory if present."""
         self._safe_remove_path(self.deps_dir_for(workdir))
 
+    def cleanup_repo_dir(self, workdir: Path) -> None:
+        """Delete a target repository's scratch checkout once its task is finished."""
+        self._safe_remove_path(workdir)
+
     def cleanup_active_containers(self) -> None:
         """Force-remove any currently tracked running containers (used on SIGTERM/SIGINT)."""
         for cname in list(self._active_containers):

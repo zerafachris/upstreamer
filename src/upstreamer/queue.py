@@ -724,8 +724,10 @@ class CronRunner:
                     f"{owner}/{name}", progress_dir=self._progress.checkout_dir
                 )
                 self._sandbox.cleanup_deps_dir(scratch_dir)
+                # The task is over (PR opened, dropped or failed): drop the checkout too.
+                self._sandbox.cleanup_repo_dir(scratch_dir)
             except Exception:
-                logger.debug("skipping deps cleanup for %s/%s", owner, name)
+                logger.debug("skipping scratch cleanup for %s/%s", owner, name)
 
     def _execute_contribute(
         self,
