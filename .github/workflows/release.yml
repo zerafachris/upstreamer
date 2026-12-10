@@ -29,6 +29,8 @@ concurrency:
 jobs:
   status:
     name: status
+    # US4-L1: only ever run from main, so a dispatch on a branch cannot plan a release.
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -92,7 +94,8 @@ jobs:
             PENDING=false
           else
             VERSION=$(git-cliff --bumped-version)
-            if ! grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$VERSION"; then
+            # US4-I1: a bash test, not grep, so a multi-line value cannot reach $GITHUB_OUTPUT.
+            if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "::error::Unexpected version from git-cliff: ${VERSION}"
               exit 1
             fi
@@ -128,7 +131,8 @@ jobs:
   publish:
     name: publish
     needs: status
-    if: ${{ needs.status.outputs.pending == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    # US4-L1: the tag is always cut from main, never from a branch dispatch.
+    if: ${{ github.ref == 'refs/heads/main' && needs.status.outputs.pending == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -172,6 +176,8 @@ jobs:
           TARGET_REPO: ${{ github.repository }}
           VERSION: ${{ needs.status.outputs.version }}
           LAST_TAG: ${{ needs.status.outputs.last_tag }}
+          # US4-L2: outside the checkout, so a committed symlink cannot make the write land elsewhere.
+          NOTES: ${{ runner.temp }}/release-notes.md
         run: |
           set -euo pipefail
           if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
@@ -179,11 +185,11 @@ jobs:
             exit 1
           fi
           if [ -n "$LAST_TAG" ]; then
-            git-cliff "${LAST_TAG}..HEAD" --tag "${VERSION}" --output release-notes.md
+            git-cliff "${LAST_TAG}..HEAD" --tag "${VERSION}" --output "${NOTES}"
           else
-            git-cliff --tag "${VERSION}" --output release-notes.md
+            git-cliff --tag "${VERSION}" --output "${NOTES}"
           fi
-          if [ ! -s release-notes.md ]; then
+          if [ ! -s "${NOTES}" ]; then
             echo "::error::git-cliff produced empty release notes"
             exit 1
           fi
@@ -194,6 +200,6 @@ jobs:
           # Credentials come from GH_TOKEN via gh's helper: no token in the remote URL or on a command line.
           gh auth setup-git
           git push origin "refs/tags/${VERSION}"
-          gh release create "${VERSION}" -R "${TARGET_REPO}" --title "${VERSION}" --notes-file release-notes.md
+          gh release create "${VERSION}" -R "${TARGET_REPO}" --title "${VERSION}" --notes-file "${NOTES}"
 
           echo "Published \`${VERSION}\` on \`${TARGET_REPO}\`." >> "$GITHUB_STEP_SUMMARY"
