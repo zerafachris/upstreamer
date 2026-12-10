@@ -1638,6 +1638,8 @@ def test_deps_dir_permissions_symlink_safety_and_cleanup(tmp_path: Path) -> None
     runner.run(dry_run=True, run_id="cron-cleanup", skip_github_refresh=True)
     assert deps_seen_during_install == [True]
     assert not (cfg2.sandbox.scratch.resolve() / ".deps-acme__cleanup-demo").exists()
+    # The checkout itself is deleted once the task ends, so nothing untrusted stays on disk.
+    assert not (cfg2.sandbox.scratch.resolve() / "acme__cleanup-demo").exists()
 
 
 def test_scanner_scrub_redacts_full_email_before_excluded_domain() -> None:
