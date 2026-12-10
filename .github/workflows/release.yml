@@ -1,0 +1,199 @@
+name: release
+
+# Weekly release train: Mondays 06:00 UTC.
+#
+# Cuts a tag and a GitHub Release only when commits have landed since the last tag, so a quiet
+# week produces nothing. `workflow_dispatch` with `dry_run: true` (the default) shows exactly what
+# would be released without tagging, which is how the release path gets rehearsed.
+#
+# Every action is pinned to a commit SHA and git-cliff is pinned to a release tarball verified by
+# SHA256. `contents: write` exists only on the publish job; the decision job is read-only.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report the pending release without tagging"
+        type: boolean
+        required: true
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  status:
+    name: status
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      pending: ${{ steps.decide.outputs.pending }}
+      version: ${{ steps.decide.outputs.version }}
+      last_tag: ${{ steps.decide.outputs.last_tag }}
+      commits: ${{ steps.decide.outputs.commits }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install git-cliff (v2.14.2)
+        run: |
+          set -euo pipefail
+          VERSION="2.14.2"
+          case "$(uname -m)" in
+            x86_64)
+              ARCH="x86_64"
+              SHA256="24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4"
+              ;;
+            aarch64|arm64)
+              ARCH="aarch64"
+              SHA256="69e208f6e4baef3a0f9b759d5f44223aa9336b86c691072a3d0c98d35a816e69"
+              ;;
+            *)
+              echo "::error::Unsupported architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+          TARBALL="git-cliff-${VERSION}-${ARCH}-unknown-linux-gnu.tar.gz"
+          DIR="${RUNNER_TEMP}/git-cliff"
+          mkdir -p "$DIR"
+          curl -fsSL -o "${DIR}/${TARBALL}" "https://github.com/orhun/git-cliff/releases/download/v${VERSION}/${TARBALL}"
+          echo "${SHA256}  ${DIR}/${TARBALL}" | sha256sum -c -
+          tar -xzf "${DIR}/${TARBALL}" -C "$DIR" --strip-components=1 "git-cliff-${VERSION}/git-cliff"
+          chmod +x "${DIR}/git-cliff"
+          echo "$DIR" >> "$GITHUB_PATH"
+
+      - name: Decide whether there is anything to release
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          LAST_TAG=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          if [ -z "$LAST_TAG" ]; then
+            COMMITS=$(git rev-list --count HEAD)
+          else
+            COMMITS=$(git rev-list --count "${LAST_TAG}..HEAD")
+          fi
+
+          PENDING=true
+          VERSION=""
+          if [ "$COMMITS" -eq 0 ]; then
+            PENDING=false
+          else
+            VERSION=$(git-cliff --bumped-version)
+            if ! grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$VERSION"; then
+              echo "::error::Unexpected version from git-cliff: ${VERSION}"
+              exit 1
+            fi
+            # A tag with no release yet is still unpublishable by this train: refuse to silently
+            # repair history, and let a human decide.
+            if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+              echo "::error::Tag ${VERSION} already exists locally"
+              exit 1
+            fi
+            if gh api "repos/${TARGET_REPO}/git/ref/tags/${VERSION}" >/dev/null 2>&1; then
+              echo "::error::Tag ${VERSION} already exists on ${TARGET_REPO}"
+              exit 1
+            fi
+          fi
+
+          {
+            echo "### Release train"
+            echo "- Last tag: \`${LAST_TAG:-none}\`"
+            echo "- Commits since: ${COMMITS}"
+            echo "- Pending release: **${PENDING}**"
+            if [ "$PENDING" = "true" ]; then echo "- Next version: \`${VERSION}\`"; fi
+            echo "- Dry run: ${DRY_RUN}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "pending=${PENDING}"
+            echo "version=${VERSION}"
+            echo "last_tag=${LAST_TAG}"
+            echo "commits=${COMMITS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "pending=${PENDING} version=${VERSION:-none} commits=${COMMITS}"
+
+  publish:
+    name: publish
+    needs: status
+    if: ${{ needs.status.outputs.pending == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install git-cliff (v2.14.2)
+        run: |
+          set -euo pipefail
+          VERSION="2.14.2"
+          case "$(uname -m)" in
+            x86_64)
+              ARCH="x86_64"
+              SHA256="24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4"
+              ;;
+            aarch64|arm64)
+              ARCH="aarch64"
+              SHA256="69e208f6e4baef3a0f9b759d5f44223aa9336b86c691072a3d0c98d35a816e69"
+              ;;
+            *)
+              echo "::error::Unsupported architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+          TARBALL="git-cliff-${VERSION}-${ARCH}-unknown-linux-gnu.tar.gz"
+          DIR="${RUNNER_TEMP}/git-cliff"
+          mkdir -p "$DIR"
+          curl -fsSL -o "${DIR}/${TARBALL}" "https://github.com/orhun/git-cliff/releases/download/v${VERSION}/${TARBALL}"
+          echo "${SHA256}  ${DIR}/${TARBALL}" | sha256sum -c -
+          tar -xzf "${DIR}/${TARBALL}" -C "$DIR" --strip-components=1 "git-cliff-${VERSION}/git-cliff"
+          chmod +x "${DIR}/git-cliff"
+          echo "$DIR" >> "$GITHUB_PATH"
+
+      - name: Tag and publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.status.outputs.version }}
+          LAST_TAG: ${{ needs.status.outputs.last_tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+            echo "::error::Tag ${VERSION} already exists"
+            exit 1
+          fi
+          if [ -n "$LAST_TAG" ]; then
+            git-cliff "${LAST_TAG}..HEAD" --tag "${VERSION}" --output release-notes.md
+          else
+            git-cliff --tag "${VERSION}" --output release-notes.md
+          fi
+          if [ ! -s release-notes.md ]; then
+            echo "::error::git-cliff produced empty release notes"
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${VERSION}" "${GITHUB_SHA}" -m "Release ${VERSION}"
+          # Credentials come from GH_TOKEN via gh's helper: no token in the remote URL or on a command line.
+          gh auth setup-git
+          git push origin "refs/tags/${VERSION}"
+          gh release create "${VERSION}" -R "${TARGET_REPO}" --title "${VERSION}" --notes-file release-notes.md
+
+          echo "Published \`${VERSION}\` on \`${TARGET_REPO}\`." >> "$GITHUB_STEP_SUMMARY"
