@@ -29,8 +29,11 @@ concurrency:
 jobs:
   status:
     name: status
-    # US4-L1: only ever run from main, so a dispatch on a branch cannot plan a release.
-    if: ${{ github.ref == 'refs/heads/main' }}
+    # US4-L1: a dispatch must come from main, so a branch cannot plan a release. Scoped to
+    # `workflow_dispatch` on purpose: `schedule` only ever runs on the default branch, so gating it on
+    # the ref name would turn a default-branch rename into a green no-op that silently disables the
+    # whole train (a skipped job is reported as success).
+    if: ${{ github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -81,7 +84,12 @@ jobs:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
         run: |
           set -euo pipefail
-          LAST_TAG=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          # `v[0-9]*` and `--merged HEAD`: a `vendor-*` tag at the tip would otherwise be picked as the
+          # last tag, giving COMMITS=0 and a green "nothing releasable" while commits are actually
+          # pending, and a tag on an unmerged branch would make the range below count the wrong set.
+          # `|| true` is load-bearing under `set -o pipefail`: `git tag --list | head -n 1` dies with
+          # SIGPIPE (rc=141) once there are enough tags to fill the pipe. Do not delete it as noise.
+          LAST_TAG=$(git tag --list 'v[0-9]*' --merged HEAD --sort=-v:refname | head -n 1 || true)
           if [ -z "$LAST_TAG" ]; then
             COMMITS=$(git rev-list --count HEAD)
           else
@@ -93,28 +101,46 @@ jobs:
           if [ "$COMMITS" -eq 0 ]; then
             PENDING=false
           else
-            VERSION=$(git-cliff --bumped-version)
+            # git-cliff resolves its base tag by parsing every tag it can see, so a single non-semver
+            # tag on the branch (e.g. `vendor-2024`) otherwise aborts the run with "Semver error:
+            # unexpected character 'v'". Restrict it to the same shape we tag with.
+            VERSION=$(git-cliff --tag-pattern '^v[0-9]+\.[0-9]+\.[0-9]+$' --bumped-version)
             # US4-I1: a bash test, not grep, so a multi-line value cannot reach $GITHUB_OUTPUT.
             if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "::error::Unexpected version from git-cliff: ${VERSION}"
               exit 1
             fi
-            # US4-4: a range of only non-conventional commits bumps to the version already tagged, so
-            # git-cliff would hand back the previous version and the run would die later on the
-            # tag-exists check with a misleading message. Fail closed here instead.
+            # US4-4: a range of only non-conventional commits (e.g. PR titles merged without a
+            # `feat:`/`fix:` prefix) bumps to the version already tagged, so the run would otherwise die
+            # on the tag-exists check below with a misleading message. This is the same state as a week
+            # with no commits at all, so it takes the same green path -- but through $GITHUB_OUTPUT and
+            # the step summary, so the run list keeps the evidence trail (`N commits, none releasable`).
             if [ -n "$LAST_TAG" ] && [ "$VERSION" = "$LAST_TAG" ]; then
-              echo "::error::nothing releasable since the last tag (${LAST_TAG})"
-              exit 1
+              echo "::warning::nothing releasable since the last tag (${LAST_TAG}): ${COMMITS} commits in range, none conventional"
+              PENDING=false
+              VERSION=""
             fi
             # A tag with no release yet is still unpublishable by this train: refuse to silently
-            # repair history, and let a human decide.
-            if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
-              echo "::error::Tag ${VERSION} already exists locally"
-              exit 1
-            fi
-            if gh api "repos/${TARGET_REPO}/git/ref/tags/${VERSION}" >/dev/null 2>&1; then
-              echo "::error::Tag ${VERSION} already exists on ${TARGET_REPO}"
-              exit 1
+            # repair history, and let a human decide. Skipped when PENDING is false: VERSION is empty
+            # there, and an empty tag name must never reach `gh api`.
+            if [ "$PENDING" = "true" ]; then
+              # git-cliff resolves its base tag by commit distance, not by version order, so a lower
+              # version tagged nearer HEAD (a backport cut after a feature release) makes it propose a
+              # version below the highest tag, and the tag-exists checks below genuinely pass. This is
+              # what closes that: the tag list above only fixes reporting and the commit range.
+              if [ -n "$LAST_TAG" ] &&
+                [ "$(printf '%s\n%s\n' "$LAST_TAG" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+                echo "::error::git-cliff proposed ${VERSION}, which is not above the highest tag ${LAST_TAG}"
+                exit 1
+              fi
+              if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+                echo "::error::Tag ${VERSION} already exists locally"
+                exit 1
+              fi
+              if gh api "repos/${TARGET_REPO}/git/ref/tags/${VERSION}" >/dev/null 2>&1; then
+                echo "::error::Tag ${VERSION} already exists on ${TARGET_REPO}"
+                exit 1
+              fi
             fi
           fi
 
