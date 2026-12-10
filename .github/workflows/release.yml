@@ -99,6 +99,13 @@ jobs:
               echo "::error::Unexpected version from git-cliff: ${VERSION}"
               exit 1
             fi
+            # US4-4: a range of only non-conventional commits bumps to the version already tagged, so
+            # git-cliff would hand back the previous version and the run would die later on the
+            # tag-exists check with a misleading message. Fail closed here instead.
+            if [ -n "$LAST_TAG" ] && [ "$VERSION" = "$LAST_TAG" ]; then
+              echo "::error::nothing releasable since the last tag (${LAST_TAG})"
+              exit 1
+            fi
             # A tag with no release yet is still unpublishable by this train: refuse to silently
             # repair history, and let a human decide.
             if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
