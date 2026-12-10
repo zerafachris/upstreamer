@@ -15,9 +15,10 @@
 
 Automated open-source contribution runner using rootless containerized AI coding agents and a git-backed progress repository.
 
-> **This repository is maintained entirely by an AI software factory.** Nobody commits here by hand. Open an issue with
-> what you want changed, and the factory will triage, implement, review and ship it as soon as possible. Releases go out
-> every Monday, and only when new pull requests have landed since the last one.
+> **This repository is maintained entirely by an AI software factory.** All commits here are written by the
+> factory. Open an issue with what you want changed, and the factory will triage, implement, review and ship it as
+> soon as possible. Releases are cut from `main` in batches, not for every change — and only when new pull requests
+> have landed since the last one.
 
 ## Architecture
 
