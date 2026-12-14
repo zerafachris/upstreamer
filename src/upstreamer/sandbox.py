@@ -85,6 +85,9 @@ REPO_AGENT_CONFIG_RELPATHS_LOWER: frozenset[str] = frozenset(
 )
 
 MAX_REQUIREMENTS_FILE_BYTES = 256 * 1024
+# Wall-clock budget for one shallow `git clone`. Large monorepos and fork branches fetched by name
+# can take minutes on a slow link; a clone over budget fails its task, never the whole run.
+CLONE_TIMEOUT_S = 300
 MAX_LOCKFILE_BYTES = 4 * 1024 * 1024
 
 _ALLOWED_CARGO_SOURCES = frozenset(
@@ -1000,14 +1003,22 @@ class SandboxRunner:
             validate_branch_name(branch)
             cmd.extend(["--branch", branch])
         cmd.extend(["--", clone_url, str(dest)])
-        proc = self._runner(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=120,
-            env=self._clean_git_env(),
-        )
+        try:
+            proc = self._runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=CLONE_TIMEOUT_S,
+                env=self._clean_git_env(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            # Callers handle SandboxError per task; a raw TimeoutExpired would escape them
+            # and end the whole run.
+            self._safe_remove_path(dest)
+            raise SandboxError(
+                f"git clone timed out for {repo} after {CLONE_TIMEOUT_S} seconds"
+            ) from exc
         if proc.returncode != 0:
             raise SandboxError(f"git clone failed for {repo}: {(proc.stderr or '').strip()[:300]}")
         self._remove_repo_deps_dir(dest)

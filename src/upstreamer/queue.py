@@ -762,11 +762,16 @@ class CronRunner:
             return "dropped", "none"
 
         clone_url = self._target_clone_url(repo)
-        workdir = self._sandbox.clone_repo(
-            clone_url,
-            repo,
-            progress_dir=self._progress.checkout_dir,
-        )
+        try:
+            workdir = self._sandbox.clone_repo(
+                clone_url,
+                repo,
+                progress_dir=self._progress.checkout_dir,
+            )
+        except SandboxError as exc:
+            task["status"] = "blocked"
+            events.append(f"Task {task_id} blocked: could not clone {repo}: {exc}")
+            return "failed", "none"
         local_policy_files = _collect_local_policy_files(workdir)
         if local_policy_files:
             local_decision = check_ai_policy(local_policy_files)
