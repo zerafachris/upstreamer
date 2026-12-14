@@ -323,6 +323,12 @@ class ProgressRepo:
                 if expires <= ts:
                     took_over = True
 
+            # A dry run checks the lock but never writes it: the file would never be committed
+            # or released, so it would linger in the checkout and `status` would show a phantom
+            # holder.
+            if dry_run:
+                return took_over
+
             lock_doc = {
                 "run_id": run_id,
                 "runner_id": self._cfg.runner_id,
@@ -330,8 +336,6 @@ class ProgressRepo:
                 "expires": _format_iso(ts + timedelta(hours=ttl_hours)),
             }
             self.write_state("state/lock.json", lock_doc)
-            if dry_run:
-                return took_over
 
             committed = self._commit_allowlisted(
                 f"chore(lock): acquire lock for {run_id}",
