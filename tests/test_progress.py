@@ -143,3 +143,45 @@ def test_direct_mode_strips_github_token_from_git_env(
     env = repo._git_env()
     assert "GH_TOKEN" not in env
     assert "GITHUB_TOKEN" not in env
+
+
+def test_dry_run_acquire_leaves_no_lock_and_status_reports_free(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Issue #11: `status` reads state/lock.json without syncing, so a dry-run lease left in the
+    # checkout showed up as a phantom holder.
+    from upstreamer.cli import cmd_status
+
+    bare = _init_bare_progress_remote(tmp_path)
+    cfg = _make_config(tmp_path, bare)
+    scanner = Scanner.from_config(cfg)
+    checkout = tmp_path / "clone-dry"
+    repo = ProgressRepo(cfg, checkout_dir=checkout, scanner=scanner)
+    repo.sync()
+    now = datetime(2026, 12, 9, 6, 0, tzinfo=UTC)
+
+    assert repo.acquire_shared_lock("run-dry", now=now, dry_run=True) is False
+    assert repo.read_state("state/lock.json", {}) == {}
+    dirty = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=checkout, capture_output=True, text=True, check=True
+    ).stdout
+    assert dirty == ""
+
+    assert cmd_status(cfg, progress_dir=checkout) == 0
+    assert "Lock: free" in capsys.readouterr().out
+
+
+def test_dry_run_acquire_still_respects_a_live_lock(tmp_path: Path) -> None:
+    bare = _init_bare_progress_remote(tmp_path)
+    cfg = _make_config(tmp_path, bare)
+    scanner = Scanner.from_config(cfg)
+    now = datetime(2026, 12, 9, 6, 0, tzinfo=UTC)
+
+    holder = ProgressRepo(cfg, checkout_dir=tmp_path / "clone-real", scanner=scanner)
+    holder.sync()
+    holder.acquire_shared_lock("run-real", now=now, ttl_hours=2)
+
+    dry = ProgressRepo(cfg, checkout_dir=tmp_path / "clone-dry", scanner=scanner)
+    dry.sync()
+    with pytest.raises(LockHeldError):
+        dry.acquire_shared_lock("run-dry", now=now + timedelta(minutes=5), dry_run=True)
