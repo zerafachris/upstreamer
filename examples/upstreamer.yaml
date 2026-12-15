@@ -47,3 +47,12 @@ exclusions:
 targets:
   include_topics: [python, data]
   exclude_repos: []
+# Optional: tier-weighted candidate discovery for `upstreamer discover` and cron auto-run.
+tiers:
+  - name: data-eng
+    weight: 1.0
+    repos:
+      - dbt-labs/dbt-core
+  - name: ai-tools
+    weight: 0.8
+    repos: [BerriAI/litellm]

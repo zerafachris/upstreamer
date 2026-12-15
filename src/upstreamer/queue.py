@@ -19,6 +19,7 @@ from typing import Any
 
 from upstreamer.agents import AgentAdapter, AgentStatus, build_adapter
 from upstreamer.config import ControlConfig
+from upstreamer.discover import discover_and_enqueue
 from upstreamer.github import (
     GitHubClient,
     GitHubError,
@@ -278,8 +279,13 @@ def refresh_prs_and_queue(
     now: datetime,
     excluded: list[dict[str, Any]] | None = None,
     scanner: Scanner | None = None,
+    audit_batch: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Refresh state/prs.json from GitHub and enqueue maintain tasks for actionable open PRs."""
+    """Refresh state/prs.json from GitHub and enqueue maintain tasks for actionable open PRs.
+
+    Open-PR audits are bounded to the N least-recently-checked PRs
+    (`audit_batch`, defaulting to `modes.cron.max_followups`) via `last_checked_at`.
+    """
     live = github.fetch_authored_prs(
         config.identity.github_user,
         exclude_orgs=config.exclusions.orgs,
@@ -307,11 +313,16 @@ def refresh_prs_and_queue(
 
     excluded_list = excluded or []
     now_iso = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for key, pr in list(existing_by_key.items()):
-        if pr.get("state") != "OPEN":
-            continue
-        if not is_repo_excluded(pr["repo"], config, excluded_list).allowed:
-            continue
+    batch_limit = config.modes.cron.max_followups if audit_batch is None else audit_batch
+    open_prs = [
+        (key, pr)
+        for key, pr in existing_by_key.items()
+        if pr.get("state") == "OPEN" and is_repo_excluded(pr["repo"], config, excluded_list).allowed
+    ]
+    open_prs.sort(key=lambda kv: str(kv[1].get("last_checked_at") or ""))
+    for key, pr in open_prs[: max(batch_limit, 0)]:
+        pr["last_checked_at"] = now_iso
+        existing_by_key[key] = pr
         try:
             detail = github.fetch_pr_status(pr["repo"], int(pr["number"]))
         except Exception as exc:
@@ -482,6 +493,28 @@ class CronRunner:
                     excluded=excluded,
                     scanner=self._scanner,
                 )
+
+            # 4b. Auto-discover contribute candidates when the contribute queue is empty.
+            if self._cfg.tiers and not any(
+                q.get("status") == "pending" and q.get("kind") == "contribute" for q in queue
+            ):
+                try:
+                    added = discover_and_enqueue(
+                        self._github,
+                        self._cfg,
+                        prs,
+                        queue,
+                        excluded,
+                        now=start_dt,
+                        scanner=self._scanner,
+                    )
+                    if added:
+                        events.append(f"Discovered {len(added)} contribute candidate(s).")
+                except Exception as exc:
+                    logger.warning(
+                        "discover failed: %s",
+                        self._scanner.scrub(str(exc), max_chars=200),
+                    )
 
             # 5. Select eligible tasks within cron mode budgets.
             cron_cfg = self._cfg.modes.cron

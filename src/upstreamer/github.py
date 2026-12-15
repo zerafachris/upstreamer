@@ -383,6 +383,70 @@ class GitHubClient:
                 break
         return results
 
+    def search_issues(
+        self,
+        repo: str,
+        labels: tuple[str, ...] = ("good first issue", "help wanted"),
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Search open issues in one repository by label via `gh search issues`."""
+        owner, name = validate_repo_slug(repo)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValidationError(f"invalid search issue limit: {limit!r}")
+        args = [
+            "search",
+            "issues",
+            "--repo",
+            f"{owner}/{name}",
+            "--state",
+            "open",
+            "--json",
+            "number,title,labels,assignees,updatedAt,url",
+            "--limit",
+            str(limit),
+        ]
+        for label in labels:
+            if not isinstance(label, str) or not label.strip():
+                raise ValidationError(f"invalid search label: {label!r}")
+            args += ["--label", label.strip()]
+
+        raw = self._run_gh(args)
+        try:
+            payload = json.loads(raw) if raw.strip() else []
+        except json.JSONDecodeError as exc:
+            raise GitHubError("failed to parse gh search issues output") from exc
+        if not isinstance(payload, list):
+            raise GitHubError("unexpected response from gh search issues")
+
+        results: list[dict[str, Any]] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            number = item.get("number")
+            if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+                continue
+            raw_labels = item.get("labels") or []
+            raw_assignees = item.get("assignees") or []
+            label_names = tuple(
+                str(entry.get("name") if isinstance(entry, dict) else entry)
+                for entry in (raw_labels if isinstance(raw_labels, list) else [])
+            )
+            assignee_names = tuple(
+                str(entry.get("login") if isinstance(entry, dict) else entry)
+                for entry in (raw_assignees if isinstance(raw_assignees, list) else [])
+            )
+            results.append(
+                {
+                    "number": number,
+                    "title": str(item.get("title") or "")[:500],
+                    "labels": label_names,
+                    "assignees": assignee_names,
+                    "updated_at": str(item.get("updatedAt") or "")[:40],
+                    "url": str(item.get("url") or "")[:500],
+                }
+            )
+        return results
+
     def fetch_pr_status(self, repo: str, number: int) -> dict[str, Any]:
         owner, name = validate_repo_slug(repo)
         if isinstance(number, bool) or not isinstance(number, int) or number < 1:
