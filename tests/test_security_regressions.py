@@ -40,11 +40,13 @@ from upstreamer.queue import (
 )
 from upstreamer.readme import escape_md
 from upstreamer.sandbox import (
+    CLONE_TIMEOUT_S,
     CONTAINER_DEPS_MOUNT,
     CONTAINER_TMPFS_NOEXEC_SPEC,
     CONTAINER_TMPFS_SPEC,
     MAX_REQUIREMENTS_FILE_BYTES,
     NeedsNetworkBuildError,
+    SandboxError,
     SandboxRunner,
     _is_repo_regular_file,
     detect_install_command,
@@ -1781,3 +1783,99 @@ def test_cron_runner_signal_handler_cleans_up_active_containers(tmp_path: Path) 
     assert not sb._active_containers
     assert signal.getsignal(signal.SIGTERM) is orig_term
     assert signal.getsignal(signal.SIGINT) is orig_int
+
+
+# --- Clone budget: a slow clone costs its task, never the whole run (issue #10) ---
+
+
+def test_clone_repo_timeout_raises_sandbox_error(tmp_path: Path) -> None:
+    def slow_clone(cmd, **kwargs):
+        assert kwargs["timeout"] == CLONE_TIMEOUT_S
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
+
+    runner = SandboxRunner(_sandbox_cfg(tmp_path), runner=slow_clone)
+    with pytest.raises(SandboxError, match="timed out"):
+        runner.clone_repo("https://example.invalid/acme/demo.git", "acme/demo", branch="fix/x")
+
+
+def test_clone_timeout_blocks_each_task_and_the_run_completes(tmp_path: Path) -> None:
+    bare_prog = _init_progress_bare(
+        tmp_path,
+        queue=[
+            {
+                "id": "m-slow-fork",
+                "kind": "maintain",
+                "repo": "acme/mono",
+                "title": "Follow up on PR #7",
+                "score": 95,
+                "status": "pending",
+                "pr_number": 7,
+            },
+            {
+                "id": "t-slow-target",
+                "kind": "contribute",
+                "repo": "acme/mono2",
+                "title": "Small fix",
+                "score": 90,
+                "status": "pending",
+            },
+        ],
+    )
+    cfg = _control_cfg(tmp_path, progress_url=str(bare_prog))
+    sc = Scanner.from_config(cfg)
+
+    def fake_gh(cmd, **kwargs):
+        if "pr" in cmd and "view" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "title": "Fix bug",
+                        "reviewDecision": "CHANGES_REQUESTED",
+                        "headRefName": "upstreamer/fix-7",
+                        "headRepositoryOwner": {"login": "example-user"},
+                        "reviews": [],
+                        "comments": [],
+                        "statusCheckRollup": [],
+                    }
+                ),
+                stderr="",
+            )
+        if "contents/" in " ".join(cmd):
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 404 Not Found")
+        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    clones: list[list[str]] = []
+
+    def fake_podman(cmd, **kwargs):
+        if cmd[0] == "git" and "clone" in cmd:
+            clones.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, timeout=kwargs.get("timeout"))
+        if cmd[0] == "git":
+            return subprocess.run(cmd, **kwargs)
+        if cmd[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout="podman 5.0", stderr="")
+        raise AssertionError("agent must not run when the clone timed out")
+
+    gh = GitHubClient(scanner=sc, runner=fake_gh)
+    sb = SandboxRunner(cfg.sandbox, runner=fake_podman)
+    prog = ProgressRepo(cfg, checkout_dir=tmp_path / "prog-slow", scanner=sc, github=gh)
+    runner = CronRunner(
+        cfg,
+        progress=prog,
+        github=gh,
+        sandbox=sb,
+        scanner=sc,
+        now_fn=lambda: NOW,
+        preflight_readers=(lambda: 1.0, lambda: 8192),
+        target_url_fn=lambda _r: "https://example.invalid/acme/mono2.git",
+    )
+    out = runner.run(dry_run=True, run_id="cron-slow-clone", skip_github_refresh=True)
+    assert out.status == "completed"
+    assert any("--branch" in c for c in clones), "fork-branch clone was not attempted"
+    assert any("--branch" not in c for c in clones), "target clone was not attempted"
+    queue_after = json.loads((prog.checkout_dir / "state" / "queue.json").read_text())
+    assert {t["id"]: t["status"] for t in queue_after} == {
+        "m-slow-fork": "blocked",
+        "t-slow-target": "blocked",
+    }
