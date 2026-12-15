@@ -87,6 +87,8 @@ Commands:
 | `upstreamer run --config <path> [--mode cron] [--dry-run]` | Run one scheduled contribution/maintenance cycle. `--dry-run` skips fork pushes, PR creation/comments, and progress-repo pushes. |
 | `upstreamer status --config <path>` | Print a summary of tracked PRs, pending queue items, exclusions, and lock state. |
 | `upstreamer readme --config <path> [--write]` | Render the `README.md` showcase block (prints to stdout, or updates `README.md` in place with `--write`). |
+| `upstreamer schedule --config <path> [--every 6h] [--install]` | Print a systemd user service/timer and a crontab line that run `upstreamer run --mode cron`. `--install` writes the unit files under `$XDG_CONFIG_HOME/systemd/user` (default `~/.config/systemd/user`) and prints the `systemctl --user` enable commands; it never invokes `systemctl` itself. |
+| `upstreamer discover --config <path> [--dry-run]` | Search `tiers:` repos for `good first issue` / `help wanted` issues and enqueue pending `contribute` tasks in `state/queue.json`. `--dry-run` prints candidates and scores without writing or pushing state. |
 
 ## Configuration
 
@@ -107,6 +109,11 @@ Key sections:
 - `caps` & `mix`: Rate caps (`new_prs_24h`, `open_prs_per_repo`, `repo_cooldown_days`, `min_confidence`) and contribute/maintain task ratio.
 - `sandbox`: Container engine (`podman`), `scratch` path (must not be `/tmp` or `/var/tmp`), digest-pinned `test_image`, `memory`, `cpus`, `pids`, `timeout_min`, and `preflight` thresholds.
 - `exclusions` & `targets`: Excluded orgs, excluded email domains, optional `deny_list_file`, topic filters, and excluded repos.
+- `tiers` (optional): Tier-weighted candidate discovery. Each tier has a unique `name` (`[A-Za-z0-9_.-]`, 1-60 chars), a `weight` (`> 0`, `<= 10`), and a list of `owner/name` repos; a repo may appear in only one tier. `upstreamer discover` (and cron auto-discovery when the contribute queue is empty) queries `gh search issues` per tier repo, skips assigned issues, excluded repos, and issue ids already in `state/queue.json`, caps 5 enqueued candidates per tier per run, and scores each candidate `round(weight * 10 * recency, 2)` where recency is `1.0` for issues updated within 7 days, `0.7` within 30 days, else `0.4`. Tiers rotate by oldest last PR derived from `state/prs.json` (tiers with no PRs first; ties broken by higher weight, then name).
+
+### Scheduling (`upstreamer schedule`)
+
+`upstreamer schedule --config <path>` prints a `upstreamer.service` + `upstreamer.timer` systemd user unit pair (`OnUnitActiveSec=<interval>`, `Persistent=true`) and one crontab line, with the Python executable and config path resolved to absolute paths and shell-quoted. `--every` accepts `<int><h|m>` (for example `6h` or `90m`; default `6h`) and rejects anything else. With `--install`, the two unit files are written (mode `0644`) under `$XDG_CONFIG_HOME/systemd/user/` or `~/.config/systemd/user/` — never under `/tmp` or `/var/tmp` — and the two `systemctl --user` commands to run are printed; the command does not execute `systemctl`.
 
 ### Pinning GitHub SSH Host Keys (`direct` mode)
 
@@ -132,7 +139,7 @@ known_hosts_file: /etc/example/github_known_hosts
 Only allowlisted paths are permitted inside the progress repository:
 
 - `README.md` — Contains `<!-- upstreamer:start -->` and `<!-- upstreamer:end -->` markers updated automatically.
-- `state/prs.json`, `state/queue.json`, `state/excluded.json`, `state/usage.json`, `state/lock.json` — JSON-schema-validated state files.
+- `state/prs.json`, `state/queue.json`, `state/excluded.json`, `state/usage.json`, `state/lock.json` — JSON-schema-validated state files. Each open PR entry may carry `last_checked_at`: the refresh audit queries at most `modes.cron.max_followups` (default `10`) least-recently-checked open PRs per run (missing/empty first), stamps `last_checked_at` on every attempted audit including failures, and leaves unselected PRs' stored `ci_status`/`review_status` untouched.
 - `tasks/<task-id>/{SPEC,NOTES,DONE}.md` — Bounded markdown notes per task.
 - `runs/<YYYY-MM-DD>/<run-id>.md` — Per-run summary reports.
 

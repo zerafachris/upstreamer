@@ -23,6 +23,7 @@ from upstreamer.validate import (
 
 NOREPLY_SUFFIX = "@users.noreply.github.com"
 HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+TIER_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,60}$")
 MEMORY_RE = re.compile(r"^[1-9]\d*[kmgKMG]$")
 EMAIL_DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
@@ -159,6 +160,22 @@ CONFIG_SCHEMA: dict[str, Any] = {
                 "exclude_repos": {"type": "array", "items": {"type": "string", "minLength": 3}},
             },
         },
+        "tiers": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "weight", "repos"],
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 60},
+                    "weight": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+                    "repos": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 3, "maxLength": 200},
+                    },
+                },
+            },
+        },
     },
 }
 
@@ -245,6 +262,13 @@ class TargetsConfig:
 
 
 @dataclass(frozen=True)
+class TierConfig:
+    name: str
+    weight: float
+    repos: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ControlConfig:
     identity: IdentityConfig
     runner_id: str
@@ -257,6 +281,7 @@ class ControlConfig:
     write_back: str
     exclusions: ExclusionsConfig = field(default_factory=ExclusionsConfig)
     targets: TargetsConfig = field(default_factory=TargetsConfig)
+    tiers: tuple[TierConfig, ...] = ()
     progress_repo_url: str | None = None
     ssh_key_file: Path | None = None
     known_hosts_file: Path | None = None
@@ -421,6 +446,28 @@ def load_config(path: Path) -> ControlConfig:
         exclude_repos=tuple(exclude_repos),
     )
 
+    tiers: list[TierConfig] = []
+    seen_tier_names: set[str] = set()
+    seen_tier_repos: set[str] = set()
+    for tier_raw in raw.get("tiers", []):
+        tier_name = tier_raw["name"]
+        if not TIER_NAME_RE.fullmatch(tier_name):
+            raise ValidationError(f"invalid tier name: {tier_name!r}")
+        if tier_name in seen_tier_names:
+            raise ValidationError(f"duplicate tier name: {tier_name}")
+        seen_tier_names.add(tier_name)
+        tier_repos: list[str] = []
+        for repo in tier_raw["repos"]:
+            validate_repo_slug(repo)
+            key = repo.lower()
+            if key in seen_tier_repos:
+                raise ValidationError(f"duplicate tier repo: {repo}")
+            seen_tier_repos.add(key)
+            tier_repos.append(repo)
+        tiers.append(
+            TierConfig(name=tier_name, weight=float(tier_raw["weight"]), repos=tuple(tier_repos))
+        )
+
     write_back = raw["write_back"]
     progress_repo_url_raw = raw.get("progress_repo_url")
     progress_repo_url = (
@@ -453,6 +500,7 @@ def load_config(path: Path) -> ControlConfig:
         write_back=write_back,
         exclusions=exclusions,
         targets=targets,
+        tiers=tuple(tiers),
         progress_repo_url=progress_repo_url,
         ssh_key_file=ssh_key_file,
         known_hosts_file=known_hosts_file,

@@ -7,11 +7,13 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from upstreamer import __version__
 from upstreamer.config import ControlConfig, load_config
+from upstreamer.discover import discover_and_enqueue
 from upstreamer.github import GitHubClient, GitHubError
 from upstreamer.progress import ProgressRepo
 from upstreamer.queue import CronRunner
@@ -24,6 +26,13 @@ from upstreamer.readme import (
 )
 from upstreamer.sandbox import SandboxError, SandboxRunner, check_preflight
 from upstreamer.scan import Scanner, scrub_summary
+from upstreamer.schedule import (
+    DEFAULT_EVERY,
+    default_unit_dir,
+    install_units,
+    render_crontab,
+    render_units,
+)
 from upstreamer.validate import ValidationError, validate_progress_repo
 
 PROGRESS_TOKEN_ENV_VAR = "UPSTREAMER_PROGRESS_TOKEN"  # noqa: S105
@@ -320,6 +329,82 @@ def cmd_run(
     return 0
 
 
+def cmd_schedule(
+    *,
+    config_path: Path,
+    every: str = DEFAULT_EVERY,
+    install: bool = False,
+    unit_dir: Path | None = None,
+) -> int:
+    """Print (or install) the systemd user units and crontab line for cron runs."""
+    resolved_config = config_path.resolve()
+    python_exe = Path(sys.executable).resolve()
+    service, timer = render_units(python_exe=python_exe, config_path=resolved_config, every=every)
+    crontab = render_crontab(python_exe=python_exe, config_path=resolved_config, every=every)
+    if install:
+        target_dir = unit_dir if unit_dir is not None else default_unit_dir()
+        written = install_units(target_dir, service, timer)
+        for path in written:
+            print(f"wrote {path}")
+        print("systemctl --user daemon-reload")
+        print("systemctl --user enable --now upstreamer.timer")
+        return 0
+    print("# --- systemd user unit: upstreamer.service ---")
+    print(service, end="")
+    print("# --- systemd user unit: upstreamer.timer ---")
+    print(timer, end="")
+    print("# --- crontab line ---")
+    print(crontab)
+    return 0
+
+
+def cmd_discover(
+    cfg: ControlConfig,
+    *,
+    progress_dir: Path,
+    dry_run: bool = False,
+    github: GitHubClient | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Enqueue tier-weighted contribute candidates into state/queue.json."""
+    if not cfg.tiers:
+        print("No tiers configured; add a tiers: block to the control config to enable discovery.")
+        return 0
+    scanner = _build_scanner(cfg)
+    progress = ProgressRepo(cfg, checkout_dir=progress_dir, scanner=scanner)
+    progress.assert_valid()
+    prs = progress.read_state("state/prs.json", [])
+    queue = progress.read_state("state/queue.json", [])
+    excluded = progress.read_state("state/excluded.json", [])
+    gh = github or GitHubClient(scanner=scanner, gh_bin=cfg.gh_bin)
+    now_dt = (now or datetime.now(UTC)).astimezone(UTC)
+    added = discover_and_enqueue(
+        gh,
+        cfg,
+        prs,
+        queue,
+        excluded,
+        now=now_dt,
+        dry_run=dry_run,
+        scanner=scanner,
+    )
+    for item in added:
+        print(f"{item['repo']}#{item['issue']} score={item['score']} {item['title']}")
+    if dry_run:
+        print(f"dry-run: {len(added)} candidate(s); state/queue.json not written")
+        return 0
+    if not added:
+        print("No new candidates.")
+        return 0
+    progress.write_state("state/queue.json", queue)
+    progress.commit_and_write_back(
+        f"chore(discover): enqueue {len(added)} candidate(s)",
+        run_id=f"discover-{now_dt.strftime('%Y%m%d-%H%M%S')}",
+    )
+    print(f"Enqueued {len(added)} candidate(s).")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="upstreamer",
@@ -334,6 +419,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("status", "Show progress repo status summary"),
         ("doctor", "Verify config, sandbox, token scopes, and progress repo hygiene"),
         ("init", "Initialize a valid local progress repo skeleton"),
+        ("schedule", "Print or install a host timer for scheduled cron runs"),
+        ("discover", "Enqueue tier-weighted contribute candidates"),
     ):
         sp = sub.add_parser(name, help=help_text)
         sp.add_argument("--config", required=True, type=Path, help="Path to local control config")
@@ -352,6 +439,23 @@ def build_parser() -> argparse.ArgumentParser:
             )
         elif name == "readme":
             sp.add_argument("--write", action="store_true", help="Write updated README.md in place")
+        elif name == "schedule":
+            sp.add_argument(
+                "--every",
+                default=DEFAULT_EVERY,
+                help="Run interval as <int><h|m> (default 6h)",
+            )
+            sp.add_argument(
+                "--install",
+                action="store_true",
+                help="Write systemd user units under $XDG_CONFIG_HOME/systemd/user",
+            )
+        elif name == "discover":
+            sp.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="Print candidates and scores without writing state/queue.json",
+            )
 
     return parser
 
@@ -366,8 +470,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     progress_dir = args.progress_dir or _default_progress_dir(cfg)
-    scanner = _build_scanner(cfg)
+    scanner: Scanner | None = None
     try:
+        if args.command == "schedule":
+            return cmd_schedule(
+                config_path=args.config,
+                every=args.every,
+                install=args.install,
+            )
+        scanner = _build_scanner(cfg)
         if args.command == "doctor":
             return cmd_doctor(cfg, progress_dir=progress_dir)
         if args.command == "init":
@@ -378,8 +489,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_status(cfg, progress_dir=progress_dir)
         if args.command == "run":
             return cmd_run(cfg, progress_dir=progress_dir, mode=args.mode, dry_run=args.dry_run)
+        if args.command == "discover":
+            return cmd_discover(cfg, progress_dir=progress_dir, dry_run=args.dry_run)
     except Exception as exc:
-        print(f"Error: {scanner.scrub(str(exc), max_chars=400)}", file=sys.stderr)
+        message = (
+            scanner.scrub(str(exc), max_chars=400)
+            if scanner is not None
+            else scrub_summary(str(exc), max_chars=400)
+        )
+        print(f"Error: {message}", file=sys.stderr)
         return 1
     return 0
 

@@ -64,6 +64,7 @@ STATE_SCHEMAS: dict[str, dict[str, Any]] = {
                 "issue": {"type": ["integer", "null"], "minimum": 1},
                 "confidence": {"type": ["integer", "null"], "minimum": 1, "maximum": 10},
                 "updated_at": {"type": ["string", "null"], "maxLength": 40},
+                "last_checked_at": {"type": ["string", "null"], "maxLength": 40},
             },
         },
     },
