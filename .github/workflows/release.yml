@@ -110,11 +110,13 @@ jobs:
               echo "::error::Unexpected version from git-cliff: ${VERSION}"
               exit 1
             fi
-            # US4-4: a range of only non-conventional commits (e.g. PR titles merged without a
-            # `feat:`/`fix:` prefix) bumps to the version already tagged, so the run would otherwise die
-            # on the tag-exists check below with a misleading message. This is the same state as a week
-            # with no commits at all, so it takes the same green path -- but through $GITHUB_OUTPUT and
-            # the step summary, so the run list keeps the evidence trail (`N commits, none releasable`).
+            # US4-4: a range with no conventionally-typed commits at all (e.g. PR titles merged without
+            # any `type:` prefix) bumps to the version already tagged, so the run would otherwise die on
+            # the tag-exists check below with a misleading message. This is the same state as a week with
+            # no commits at all, so it takes the same green path -- but through $GITHUB_OUTPUT and the
+            # step summary, so the run list keeps the evidence trail (`N commits, none releasable`).
+            # Narrower than it sounds: one `docs:`, `chore:` or `ci:` commit is enough for git-cliff to
+            # propose a patch bump, so such a week publishes a patch release (#9).
             if [ -n "$LAST_TAG" ] && [ "$VERSION" = "$LAST_TAG" ]; then
               echo "::warning::nothing releasable since the last tag (${LAST_TAG}): ${COMMITS} commits in range, none conventional"
               PENDING=false
@@ -203,6 +205,49 @@ jobs:
           chmod +x "${DIR}/git-cliff"
           echo "$DIR" >> "$GITHUB_PATH"
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The workbench installs the release wheel by URL and sha256, so a Release without
+      # `upstreamer-<version>-py3-none-any.whl` cannot be deployed. The version is stamped into the
+      # checkout for the build only; nothing is committed back to main.
+      - name: Build the wheel and sdist
+        env:
+          VERSION: ${{ needs.status.outputs.version }}
+        run: |
+          set -euo pipefail
+          PLAIN="${VERSION#v}"
+          if ! [[ "$PLAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected version: ${VERSION}"
+            exit 1
+          fi
+          python -m pip install --require-hashes -r requirements-dev.txt
+          [ "$(grep -c '^version = "' pyproject.toml)" -eq 1 ]
+          [ "$(grep -c '^__version__ = "' src/upstreamer/__init__.py)" -eq 1 ]
+          sed -i "s/^version = \".*\"$/version = \"${PLAIN}\"/" pyproject.toml
+          sed -i "s/^__version__ = \".*\"$/__version__ = \"${PLAIN}\"/" src/upstreamer/__init__.py
+          DIST="${RUNNER_TEMP}/dist"
+          mkdir -p "$DIST"
+          # setuptools comes from the hash-pinned dev requirements; no build isolation, no extra fetch.
+          # Read the target once: build_meta rewrites sys.argv while it runs.
+          python -c 'import sys; d = sys.argv[1]; from setuptools import build_meta as b; b.build_sdist(d); b.build_wheel(d)' "$DIST"
+          WHEEL="${DIST}/upstreamer-${PLAIN}-py3-none-any.whl"
+          SDIST="${DIST}/upstreamer-${PLAIN}.tar.gz"
+          test -s "$WHEEL" && test -s "$SDIST"
+          [ "$(find "$DIST" -maxdepth 1 -type f | wc -l)" -eq 2 ]
+          # The built package must report the release version, not whatever main carries.
+          python -m pip install --no-deps --target "${RUNNER_TEMP}/wheel-check" "$WHEEL"
+          GOT=$(PYTHONPATH="${RUNNER_TEMP}/wheel-check" python -c 'import upstreamer; print(upstreamer.__version__)')
+          if [ "$GOT" != "$PLAIN" ]; then
+            echo "::error::Built wheel reports ${GOT}, expected ${PLAIN}"
+            exit 1
+          fi
+          {
+            echo "### Release assets"
+            (cd "$DIST" && sha256sum -- *) | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Tag and publish the GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -227,12 +272,13 @@ jobs:
             exit 1
           fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${VERSION}" "${GITHUB_SHA}" -m "Release ${VERSION}"
-          # Credentials come from GH_TOKEN via gh's helper: no token in the remote URL or on a command line.
-          gh auth setup-git
-          git push origin "refs/tags/${VERSION}"
-          gh release create "${VERSION}" -R "${TARGET_REPO}" --title "${VERSION}" --notes-file "${NOTES}"
+          # One call creates the Release, uploads the assets and cuts the tag at GITHUB_SHA (#6). With
+          # assets, gh creates a draft, uploads, and only then publishes, which is when the tag appears.
+          # A failure part-way leaves at most a draft and no tag, so next week's train is not stranded
+          # behind a tag that has no Release.
+          gh release create "${VERSION}" -R "${TARGET_REPO}" --target "${GITHUB_SHA}" \
+            --title "${VERSION}" --notes-file "${NOTES}" \
+            "${RUNNER_TEMP}/dist/upstreamer-${VERSION#v}-py3-none-any.whl" \
+            "${RUNNER_TEMP}/dist/upstreamer-${VERSION#v}.tar.gz"
 
           echo "Published \`${VERSION}\` on \`${TARGET_REPO}\`." >> "$GITHUB_STEP_SUMMARY"
